@@ -1,5 +1,5 @@
 //! Validated public artifacts and immutable reader snapshots, independent of collection.
-use chrono::DateTime;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -55,6 +55,7 @@ impl PublicPath {
                         | "service.json"
                         | "replication-state.json"
                         | "committed.json"
+                        | "previous-committed.json"
                 )
             )
         {
@@ -114,7 +115,7 @@ impl PublicBundle {
     ) -> Result<Self> {
         if compatibility.is_empty()
             || artifacts.is_empty()
-            || DateTime::from_timestamp(generated_at, 0).is_none()
+            || Timestamp::from_second(generated_at).is_err()
         {
             return Err(StorageError::InvalidBundle(
                 "empty bundle, compatibility or invalid timestamp".into(),

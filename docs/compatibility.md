@@ -9,6 +9,53 @@ names, and your existing static web server. Switching to `cvmfs-status-server` i
 optional. Compare the [deployment options](../README.md#deployment-options), and
 use the [service guide](service.md) if you want the HTTP service or Docker/Compose.
 
+## Separating static state
+
+**Unreleased source builds.** The static generator still defaults to
+`--destination` for both public output and state. Existing commands keep their
+locations. For a new static installation, store the templates and persistent
+data beside the web root.
+
+```sh
+./target/release/cvmfs-status-page-rust --configuration /etc/cvmfs-status/config.json \
+  --destination /srv/status/public --state-directory /srv/status/private \
+  --redact-metadata --check-config
+```
+
+Run the same command without `--check-config` to publish. The offline check
+validates the configuration, rule expressions and static output paths. It
+does not scrape, create directories, acquire locks or render custom templates.
+
+To separate an existing installation safely, follow these steps.
+
+1. Stop all writers and back up the entire destination and any external history.
+2. Move `templates/`, `replication-state.json`, `generations/`, `committed.json`
+   and `previous-committed.json` into the private directory when present. Keep
+   public resources and generated pages under the destination.
+3. Move relative history stores to the same relative location under the private
+   directory. This includes `history/snapshots.jsonl`, `history/daily/` and
+   any `rejected-*.jsonl` records. Absolute paths keep their meaning. Replace
+   paths such as `../archive` with an absolute path. A separate state directory
+   must reside outside the public destination.
+4. Check the proposed command offline. The generator flags leftover templates,
+   replication state and relative history when their new counterparts are missing.
+   It locks the destination, state and any distinct history store during a run.
+5. Keep the old files out of web access, including dotfiles and backups. On
+   Unix, generated public files use mode `0644`. A change in directory layout
+   does not remove any copies already published or cached.
+
+The [optional metadata filter](json-outputs.md#optional-metadata-filter) is
+independent of state placement. Enable it only after checking clients and
+templates for references to Grafana settings, server contacts and history paths.
+Use `--show-config` for trusted local inspection of the complete configuration.
+
+A failed history update leaves current status available without `history_meta`.
+The static generator exits unsuccessfully after exporting that status. Check
+`history_meta` before reading an older `history.json` file. The HTTP service
+reports degraded storage and can keep publishing current observations.
+Malformed JSONL rows move to private `rejected-*.jsonl` files during compaction.
+Unsupported versions stop rotation. Keep the original store for diagnosis.
+
 ## What output compatibility means
 
 The generator and HTTP service share collection, health evaluation, history and
@@ -30,6 +77,9 @@ templates. They also exercise history enabled/disabled and nested output paths.
 Comparisons normalize generated timestamps, calendar dates relative to the
 evaluation day and selected unordered collections. Health, revisions, upstream
 timestamps, counts, values, configuration, URLs and HTML markup are still compared.
+The tests account explicitly for the loopback Grafana address and a corrected
+measurement timestamp. The fixture no longer expects a second, synthetic copy
+of the same sample at publication time.
 See the [fixture provenance and normalization rules](../tests/fixtures/compatibility/README.md)
 and [verification instructions](../tests/README.md#workspace-and-service-verification).
 This is evidence for the covered output contract, not a guarantee of byte-for-byte
@@ -114,8 +164,10 @@ apply even to configured history settings when history is disabled:
 | `external_metrics.timeout_seconds` | Integer from 1 through 86400, when Grafana is configured |
 | `external_metrics.stratum1_disk_usage.range_weeks` | Integer from 1 through 5200, when Grafana is configured |
 
-All four rule IDs must be present: `eessi_status`, `stratum0_servers`,
-`stratum1_servers` and `sync_servers`. Explicit S3 servers require a nonempty
+All four rule IDs must appear exactly once with nonempty conditions. The
+required IDs are `eessi_status`, `stratum0_servers`, `stratum1_servers` and
+`sync_servers`. Source builds check [every expression](../README.md#condition-evaluation-for-status)
+at startup. Authenticated Grafana requests require HTTPS. Explicit S3 servers require a nonempty
 effective repository selection after exclusions. With
 `limit_scraping_to_repositories: true`, exclusions do not affect selection.
 Existing defaults satisfy these limits. Previously

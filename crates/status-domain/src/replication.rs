@@ -154,7 +154,7 @@ impl ReplicationState {
             for (&revision, &time) in &observations.revisions {
                 anyhow::ensure!(
                     observations.expired_through.is_none_or(|r| revision > r)
-                        && chrono::DateTime::from_timestamp(time, 0).is_some(),
+                        && jiff::Timestamp::from_second(time).is_ok(),
                     "invalid replication observation"
                 );
             }
@@ -162,8 +162,7 @@ impl ReplicationState {
         anyhow::ensure!(
             legacy_first_seen
                 .iter()
-                .all(|(name, t)| !name.is_empty()
-                    && chrono::DateTime::from_timestamp(*t, 0).is_some()),
+                .all(|(name, t)| !name.is_empty() && jiff::Timestamp::from_second(*t).is_ok()),
             "invalid legacy observation"
         );
         Ok(Self {

@@ -10,9 +10,18 @@ behavior. Assets are checked byte-for-byte between export and HTTP.
 these files. Normalization covers only generated footer/JSON/metric timestamps,
 first-observation times, current history sample times (including uptime and revision
 series), Grafana fetch time, the deliberately seeded historical sample time, and
-calendar bucket dates expressed as offsets from the evaluation day. Source manifest
-revision timestamps, live Grafana sample timestamps, values, counts, health,
-markup, whitespace, escaping, URLs and public configuration remain unchanged.
+calendar bucket dates expressed as offsets from the evaluation day.
+
+The frozen files remain unchanged. The comparison first verifies the original
+Grafana URL and checks the current configuration against the fixture server's
+numeric loopback URL. This local HTTP fixture receives no credentials. The
+`catching_up` reference contains a live disk sample and an erroneous second
+copy at publication time. The test asserts the original pair and requires
+exactly one sample with the timestamp supplied by the mock, kept inside the
+52-week window. Both binaries must preserve all distinct repository revisions,
+including 10 and 12 at the same timestamp. All other values, source manifest
+times, health, markup, whitespace, escaping, URLs and public configuration
+continue to be compared.
 Unordered response arrays and metric lines use the existing comparison normalizer.
 
 To intentionally regenerate from an independently built reference:

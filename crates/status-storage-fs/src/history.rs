@@ -1,16 +1,14 @@
-use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
+use anyhow::{ensure, Context, Result};
+use jiff::{civil::Date, SignedDuration, Timestamp};
 use log::warn;
-use serde::Serialize;
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 use crate::atomic_write;
-use status_domain::history::*;
-#[cfg(test)]
-use status_domain::models::Status;
+use status_domain::history::{utc_date, DailyRollup, HistoryView, PendingDay, Snapshot, DAY};
 
 #[derive(Debug, Clone)]
 pub struct HistoryConfig {
@@ -20,33 +18,45 @@ pub struct HistoryConfig {
     pub expected_repositories: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
 pub struct HistoryStore {
-    root: PathBuf,
     cfg: HistoryConfig,
+    log: PathBuf,
+    daily: PathBuf,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct CompactionReport {
+    pub view: HistoryView,
     pub invalid_lines: usize,
-    pub raw_retained: usize,
     pub raw_rolled_up: usize,
-    pub daily_deleted: usize,
+}
+
+#[derive(Default)]
+struct Rotation {
+    days: BTreeMap<Date, PendingDay>,
+    retained: BTreeSet<Date>,
+    replacement: Option<BufWriter<NamedTempFile>>,
+    rejected: Option<BufWriter<NamedTempFile>>,
 }
 
 impl HistoryStore {
     pub fn open(cfg: HistoryConfig) -> Result<Self> {
-        crate::create_directories(&cfg.directory.join("daily"))
-            .with_context(|| format!("failed to create history dir {:?}", cfg.directory))?;
-        Ok(Self {
-            root: cfg.directory.clone(),
-            cfg,
-        })
+        let log = cfg.directory.join("snapshots.jsonl");
+        let daily = cfg.directory.join("daily");
+        crate::create_directories(&daily)
+            .with_context(|| format!("creating {}", daily.display()))?;
+        ensure!(
+            daily.symlink_metadata()?.is_dir(),
+            "expected private directory {}",
+            daily.display()
+        );
+        Ok(Self { cfg, log, daily })
     }
 
     pub fn append(&self, snap: &Snapshot) -> Result<()> {
-        crate::create_directories(&self.root)?;
-        let path = self.snapshots_path();
+        snap.date()?;
+        crate::check_private_file(&self.log)?;
+        let path = &self.log;
         let mut options = fs::OpenOptions::new();
         options.create(true).append(true).read(true);
         #[cfg(unix)]
@@ -55,204 +65,239 @@ impl HistoryStore {
             options.mode(0o600);
         }
         let mut file = options
-            .open(&path)
-            .with_context(|| format!("failed to open {:?}", path))?;
+            .open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
         // A killed append may leave a truncated final line. Keep it separate
         // so the next complete observation survives recovery and compaction.
+        let mut bytes = Vec::new();
         if file.metadata()?.len() > 0 {
-            use std::io::{Read, Seek, SeekFrom};
+            use std::io::{Seek, SeekFrom};
             file.seek(SeekFrom::End(-1))?;
             let mut tail = [0];
             file.read_exact(&mut tail)?;
             if tail[0] != b'\n' {
-                file.write_all(b"\n")?;
+                bytes.push(b'\n');
             }
         }
-        let mut bytes = serde_json::to_vec(snap)?;
+        serde_json::to_writer(&mut bytes, snap)?;
         bytes.push(b'\n');
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::File::open(&self.root)?.sync_all()?;
+        File::open(&self.cfg.directory)?.sync_all()?;
         Ok(())
     }
 
-    pub fn compact_and_rotate(&self, now: DateTime<Utc>) -> Result<CompactionReport> {
+    /// Parse raw facts once under the store lock. Replacing the raw log is
+    /// safe only after all rollups and rejected records have been flushed.
+    pub fn compact_and_rotate(&self, now: Timestamp, days: u32) -> Result<CompactionReport> {
+        let today = utc_date(now);
+        let raw_cutoff = today.checked_sub(SignedDuration::from_secs(
+            i64::from(self.cfg.retention_days_raw) * DAY,
+        ))?;
+        let daily_cutoff = today.checked_sub(SignedDuration::from_secs(
+            i64::from(self.cfg.retention_days_daily) * DAY,
+        ))?;
+        let now = now.as_second();
+        let cutoff = now - i64::from(days.max(90)) * DAY;
         let mut report = CompactionReport::default();
-        let raw_lines = self.read_raw_lines()?;
-        let mut snapshots = Vec::new();
-        for (idx, line) in raw_lines.iter().enumerate() {
-            match serde_json::from_str::<Snapshot>(line) {
-                Ok(snap) => snapshots.push(snap),
-                Err(err) => {
-                    report.invalid_lines += 1;
-                    let preview: String = line.chars().take(80).collect();
-                    warn!(
-                        "{} line {}: {}; first 80 chars: {}",
-                        self.snapshots_path().display(),
-                        idx + 1,
-                        err,
-                        preview
-                    );
-                }
-            }
+        let mut rotation = self.scan(&mut report, raw_cutoff, now, cutoff)?;
+        let expired = self.reconcile(&mut rotation, &mut report.view, daily_cutoff, now, cutoff)?;
+        if let Some(rejected) = rotation.rejected {
+            let rejected = rejected.into_inner()?;
+            rejected.as_file().sync_all()?;
+            rejected.keep()?;
+            File::open(&self.cfg.directory)?.sync_all()?;
         }
-
-        let cutoff_date = (now - Duration::days(self.cfg.retention_days_raw as i64)).date_naive();
-        let (old, recent): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|s| {
-            Utc.timestamp_opt(s.t, 0)
-                .single()
-                .map(|dt| dt.date_naive() < cutoff_date)
-                .unwrap_or(false)
-        });
-        report.raw_rolled_up = old.len();
-        report.raw_retained = recent.len();
-
-        let mut by_day: BTreeMap<NaiveDate, Vec<Snapshot>> = BTreeMap::new();
-        for snap in old {
-            if let Some(date) = Utc
-                .timestamp_opt(snap.t, 0)
-                .single()
-                .map(|dt| dt.date_naive())
-            {
-                by_day.entry(date).or_default().push(snap);
-            }
+        if let Some(replacement) = rotation.replacement {
+            crate::persist(replacement.into_inner()?, &self.log)?;
         }
-        for (date, snaps) in by_day {
-            let path = self.daily_path(date);
-            if !path.exists() {
-                let rollup = roll_up(date, &snaps, &self.cfg.expected_repositories);
-                self.write_json_atomic(&path, &rollup)?;
+        if !expired.is_empty() {
+            for path in expired {
+                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
             }
+            File::open(&self.daily)?.sync_all()?;
         }
-
-        if report.raw_rolled_up > 0 || report.invalid_lines > 0 {
-            let mut text = String::new();
-            for snap in &recent {
-                text.push_str(&serde_json::to_string(snap)?);
-                text.push('\n');
-            }
-            atomic_write(&self.snapshots_path(), text.as_bytes())?;
-        }
-
-        let daily_cutoff = (now - Duration::days(self.cfg.retention_days_daily as i64))
-            .date_naive()
-            .to_string();
-        for entry in fs::read_dir(self.root.join("daily"))? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json")
-                && path.file_stem().and_then(|s| s.to_str()).unwrap_or("") < daily_cutoff.as_str()
-            {
-                fs::remove_file(&path)?;
-                report.daily_deleted += 1;
-            }
-        }
+        report.view.finish();
         Ok(report)
     }
 
-    pub fn load_for_window(&self, now: DateTime<Utc>, days: u32) -> Result<HistoryView> {
-        let cutoff = (now - Duration::days(days as i64)).timestamp();
-        let raw = self
-            .read_valid_snapshots()?
-            .into_iter()
-            .filter(|s| s.t >= cutoff)
-            .collect::<Vec<_>>();
-        let daily_cutoff = (now - Duration::days(days as i64)).date_naive();
-        let daily = self.read_daily_rollups(daily_cutoff)?;
-        Ok(HistoryView { raw, daily })
-    }
-
-    pub fn counts(&self) -> Result<(usize, usize)> {
-        Ok((
-            self.read_valid_snapshots()?.len(),
-            self.read_daily_rollups(NaiveDate::MIN)?.len(),
-        ))
-    }
-
-    fn snapshots_path(&self) -> PathBuf {
-        self.root.join("snapshots.jsonl")
-    }
-
-    fn daily_path(&self, date: NaiveDate) -> PathBuf {
-        self.root.join("daily").join(format!("{date}.json"))
-    }
-
-    fn read_raw_lines(&self) -> Result<Vec<String>> {
-        let path = self.snapshots_path();
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let file = fs::File::open(&path)?;
-        BufReader::new(file)
-            .split(b'\n')
-            .map(|line| {
-                line.map(|bytes| {
-                    String::from_utf8(bytes)
-                        .unwrap_or_else(|_| "<invalid UTF-8 history line>".to_owned())
-                })
-            })
-            .collect::<std::io::Result<Vec<_>>>()
-            .map_err(Into::into)
-    }
-
-    fn read_valid_snapshots(&self) -> Result<Vec<Snapshot>> {
-        let mut snapshots = Vec::new();
-        for (idx, line) in self.read_raw_lines()?.iter().enumerate() {
-            match serde_json::from_str::<Snapshot>(line) {
-                Ok(snap) => snapshots.push(snap),
-                Err(err) => warn!(
-                    "{} line {}: {}; first 80 chars: {}",
-                    self.snapshots_path().display(),
-                    idx + 1,
-                    err,
-                    line.chars().take(80).collect::<String>()
-                ),
+    fn scan(
+        &self,
+        report: &mut CompactionReport,
+        raw_cutoff: Date,
+        now: i64,
+        cutoff: i64,
+    ) -> Result<Rotation> {
+        let mut rotation = Rotation::default();
+        crate::check_private_file(&self.log)?;
+        let mut reader = BufReader::new(File::open(&self.log)?);
+        let mut line = Vec::new();
+        let mut prefix = 0;
+        let mut line_number = 0;
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            line_number += 1;
+            let location = || format!("{} line {}", self.log.display(), line_number);
+            let record = match serde_json::from_slice::<Snapshot>(&line) {
+                Ok(snap) => Some((snap.date().with_context(location)?, snap)),
+                // A syntactically complete document with an incompatible
+                // schema may belong to another version. Never rotate it away.
+                Err(e) if serde_json::from_slice::<serde_json::Value>(&line).is_ok() => {
+                    return Err(e).with_context(location);
+                }
+                Err(e) => {
+                    warn!("quarantining {}: {e}", location());
+                    report.invalid_lines += 1;
+                    None
+                }
+            };
+            if let Some((day, snap)) = record.as_ref().filter(|(day, _)| *day >= raw_cutoff) {
+                if let Some(tmp) = &mut rotation.replacement {
+                    tmp.write_all(&line)?;
+                } else {
+                    prefix += line.len() as u64;
+                }
+                rotation.retained.insert(*day);
+                report
+                    .view
+                    .record_raw(snap, &self.cfg.expected_repositories, now, cutoff);
+            } else {
+                if rotation.replacement.is_none() {
+                    // Usually the oldest observation is first. Copy earlier
+                    // retained bytes only for out-of-order or damaged logs.
+                    let mut tmp = BufWriter::new(NamedTempFile::new_in(&self.cfg.directory)?);
+                    if prefix > 0 {
+                        let written = io::copy(&mut File::open(&self.log)?.take(prefix), &mut tmp)?;
+                        ensure!(written == prefix, "history log changed while rotating");
+                    }
+                    rotation.replacement = Some(tmp);
+                }
+                if let Some((day, snap)) = record {
+                    report.raw_rolled_up += 1;
+                    rotation
+                        .days
+                        .entry(day)
+                        .or_default()
+                        .push(snap, &self.cfg.expected_repositories);
+                } else {
+                    let file = if let Some(file) = &mut rotation.rejected {
+                        file
+                    } else {
+                        let rejected = tempfile::Builder::new()
+                            .prefix("rejected-")
+                            .suffix(".jsonl")
+                            .tempfile_in(&self.cfg.directory)?;
+                        rotation.rejected.insert(BufWriter::new(rejected))
+                    };
+                    file.write_all(&line)?;
+                }
             }
+            line.clear();
         }
-        Ok(snapshots)
+        Ok(rotation)
     }
 
-    fn read_daily_rollups(&self, cutoff: NaiveDate) -> Result<Vec<DailyRollup>> {
-        let dir = self.root.join("daily");
-        if !dir.exists() {
-            return Ok(Vec::new());
-        }
-        let mut rollups = Vec::new();
-        for entry in fs::read_dir(dir)? {
+    fn daily_path(&self, day: Date) -> PathBuf {
+        self.daily.join(format!("{day}.json"))
+    }
+
+    fn daily_date(&self, path: &Path) -> Option<Date> {
+        let day = path.file_stem()?.to_str()?.parse::<Date>().ok()?;
+        (self.daily_path(day) == path).then_some(day)
+    }
+
+    fn load_daily(path: &Path, day: Date) -> Result<DailyRollup> {
+        let rollup: DailyRollup = serde_json::from_slice(&fs::read(path)?)?;
+        rollup.validate(day)?;
+        Ok(rollup)
+    }
+
+    // Never infer success from file existence. A crash after writing a
+    // rollup and before replacing the log must be safe to replay.
+    fn reconcile(
+        &self,
+        rotation: &mut Rotation,
+        view: &mut HistoryView,
+        daily_cutoff: Date,
+        now: i64,
+        cutoff: i64,
+    ) -> Result<Vec<PathBuf>> {
+        let mut expired = Vec::new();
+        for entry in fs::read_dir(&self.daily)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            let Some(day) = self.daily_date(&path) else {
+                warn!("ignoring unrecognized history entry {}", path.display());
+                continue;
+            };
+            let pending = rotation.days.remove(&day);
+            if !entry.file_type()?.is_file() {
+                ensure!(pending.is_none(), "cannot rotate over {}", path.display());
+                warn!("ignoring non-regular history entry {}", path.display());
                 continue;
             }
-            match fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<DailyRollup>(&text).ok())
-            {
-                Some(rollup)
-                    if NaiveDate::parse_from_str(&rollup.date, "%Y-%m-%d")
-                        .map(|d| d >= cutoff)
-                        .unwrap_or(false) =>
-                {
-                    rollups.push(rollup)
+            let rollup = match Self::load_daily(&path, day) {
+                Ok(rollup) => rollup,
+                Err(err) if pending.is_none() && day < daily_cutoff => {
+                    warn!("ignoring {}: {err}", path.display());
+                    continue;
                 }
-                Some(_) => {}
-                None => warn!("daily history rollup is corrupt: {}", path.display()),
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("invalid daily rollup {}", path.display()))
+                }
+            };
+            if let Some(raw) = pending {
+                ensure!(
+                    rollup.matches(&raw.finish(day))?,
+                    "{} conflicts with raw history",
+                    path.display()
+                );
+            }
+            ensure!(
+                !rotation.retained.contains(&day),
+                "{} overlaps retained raw history",
+                path.display()
+            );
+            if day < daily_cutoff {
+                expired.push(path);
+            } else {
+                view.record_daily(rollup, now, cutoff);
             }
         }
-        rollups.sort_by(|a, b| a.date.cmp(&b.date));
-        Ok(rollups)
-    }
-
-    fn write_json_atomic<T: Serialize>(&self, path: &Path, value: &T) -> Result<()> {
-        let json = serde_json::to_vec_pretty(value)?;
-        atomic_write(path, &json)
+        for (day, raw) in std::mem::take(&mut rotation.days) {
+            if day >= daily_cutoff {
+                let path = self.daily_path(day);
+                // A noncanonical filename can alias this path on a
+                // case-insensitive filesystem. Do not replace it.
+                ensure!(
+                    matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                    "cannot safely create {}",
+                    path.display()
+                );
+                let rollup = raw.finish(day);
+                atomic_write(&path, &serde_json::to_vec_pretty(&rollup)?)?;
+                view.record_daily(rollup, now, cutoff);
+            }
+        }
+        Ok(expired)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use status_domain::{
+        derived::derive,
+        history::{roll_up, SnapshotExt, SnapshotRepo, SnapshotServer, HISTORY_SCHEMA_VERSION},
+        models::Status,
+    };
     use tempfile::tempdir;
+
+    fn raw(store: &HistoryStore) -> Result<Vec<Snapshot>> {
+        fs::read_to_string(&store.log)?
+            .lines()
+            .map(|line| Ok(serde_json::from_str(line)?))
+            .collect()
+    }
 
     fn snapshot(t: i64) -> Snapshot {
         Snapshot {
@@ -262,6 +307,7 @@ mod tests {
             overall: Status::OK,
             categories: BTreeMap::new(),
             servers: BTreeMap::new(),
+            origin_overrides: BTreeMap::new(),
             ext: None,
         }
     }
@@ -299,10 +345,10 @@ mod tests {
             retention_days_daily: 90,
             expected_repositories: vec![],
         })?;
-        fs::write(store.snapshots_path(), tail)?;
+        fs::write(&store.log, tail)?;
         store.append(&snapshot(1_700_000_000))?;
-        store.compact_and_rotate(Utc.timestamp_opt(1_700_000_100, 0).unwrap())?;
-        assert_eq!(store.read_valid_snapshots()?.len(), 1);
+        store.compact_and_rotate(Timestamp::from_second(1_700_000_100)?, 90)?;
+        assert_eq!(raw(&store)?.len(), 1);
         Ok(())
     }
     #[test]
@@ -318,20 +364,26 @@ mod tests {
         store.append(&old)?;
         // Simulate termination after the daily rollup was committed but before
         // replacing raw history. Recovery must not double-count that day.
-        let date = Utc.timestamp_opt(old.t, 0).unwrap().date_naive();
-        store.write_json_atomic(&store.daily_path(date), &roll_up(date, &[old], &[]))?;
-        let now = Utc.timestamp_opt(1_700_000_000 + 3 * 86400, 0).unwrap();
-        store.compact_and_rotate(now)?;
-        store.compact_and_rotate(now)?;
-        let view = store.load_for_window(now, 90)?;
-        assert!(view.raw.is_empty());
-        assert_eq!(view.daily.len(), 1);
-        assert_eq!(view.daily[0].snapshots_count, 1);
+        let date = old.date()?;
+        atomic_write(
+            &store.daily_path(date),
+            &serde_json::to_vec_pretty(&roll_up(date, &[old], &[]))?,
+        )?;
+        let now = Timestamp::from_second(1_700_000_000 + 3 * DAY)?;
+        store.compact_and_rotate(now, 90)?;
+        let view = store.compact_and_rotate(now, 90)?.view;
+        assert_eq!(view.raw_count, 0);
+        assert_eq!(fs::read(&store.log)?, b"");
+        assert_eq!(view.daily_count, 1);
+        assert_eq!(
+            HistoryStore::load_daily(&store.daily_path(date), date)?.snapshots_count,
+            1
+        );
         Ok(())
     }
 
     #[test]
-    fn compaction_drops_bad_lines() -> Result<()> {
+    fn compaction_quarantines_bad_lines() -> Result<()> {
         let dir = tempdir()?;
         let store = HistoryStore::open(HistoryConfig {
             directory: dir.path().join("history"),
@@ -342,13 +394,18 @@ mod tests {
         store.append(&snapshot(1_700_000_000))?;
         std::fs::OpenOptions::new()
             .append(true)
-            .open(store.snapshots_path())?
+            .open(&store.log)?
             .write_all(b"not json\n")?;
-        let report = store.compact_and_rotate(Utc.timestamp_opt(1_700_000_100, 0).unwrap())?;
+        let report = store.compact_and_rotate(Timestamp::from_second(1_700_000_100)?, 90)?;
         assert_eq!(report.invalid_lines, 1);
-        let contents = std::fs::read_to_string(store.snapshots_path())?;
+        let contents = std::fs::read_to_string(&store.log)?;
         assert!(!contents.contains("not json"));
-        assert_eq!(store.read_valid_snapshots()?.len(), 1);
+        let rejected = fs::read_dir(&store.cfg.directory)?
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("rejected-"))
+            .expect("unparseable row must be recoverable");
+        assert_eq!(fs::read(rejected.path())?, b"not json\n");
+        assert_eq!(raw(&store)?.len(), 1);
         Ok(())
     }
 
@@ -361,29 +418,24 @@ mod tests {
             retention_days_daily: 90,
             expected_repositories: Vec::new(),
         })?;
-        let cutoff_day_snapshot = Utc.with_ymd_and_hms(2026, 6, 13, 0, 1, 0).single().unwrap();
-        let older_snapshot = Utc
-            .with_ymd_and_hms(2026, 6, 12, 23, 59, 0)
-            .single()
-            .unwrap();
-        store.append(&snapshot(cutoff_day_snapshot.timestamp()))?;
-        store.append(&snapshot(older_snapshot.timestamp()))?;
+        let cutoff_day_snapshot: Timestamp = "2026-06-13T00:01:00Z".parse()?;
+        let older_snapshot: Timestamp = "2026-06-12T23:59:00Z".parse()?;
+        store.append(&snapshot(cutoff_day_snapshot.as_second()))?;
+        store.append(&snapshot(older_snapshot.as_second()))?;
 
-        let report =
-            store.compact_and_rotate(Utc.with_ymd_and_hms(2026, 6, 14, 12, 0, 0).unwrap())?;
-
+        let report = store.compact_and_rotate("2026-06-14T12:00:00Z".parse()?, 90)?;
         assert_eq!(report.raw_rolled_up, 1);
-        let raw = store.read_valid_snapshots()?;
+        let raw = raw(&store)?;
         assert_eq!(raw.len(), 1);
-        assert_eq!(raw[0].t, cutoff_day_snapshot.timestamp());
-        assert!(store.daily_path(older_snapshot.date_naive()).exists());
-        assert!(!store.daily_path(cutoff_day_snapshot.date_naive()).exists());
+        assert_eq!(raw[0].t, cutoff_day_snapshot.as_second());
+        assert!(store.daily_path(utc_date(older_snapshot)).exists());
+        assert!(!store.daily_path(utc_date(cutoff_day_snapshot)).exists());
         Ok(())
     }
 
     #[test]
     fn daily_rollup_uses_serving_status_instead_of_revision_status() {
-        let date = NaiveDate::from_ymd_opt(2026, 6, 13).unwrap();
+        let date = jiff::civil::date(2026, 6, 13);
         let mut failed_but_serving = snapshot(1_781_337_600);
         failed_but_serving.servers.insert(
             "s1.example.org".to_string(),
@@ -404,7 +456,7 @@ mod tests {
 
     #[test]
     fn daily_rollup_marks_missing_expected_repo_failed() {
-        let date = NaiveDate::from_ymd_opt(2026, 6, 13).unwrap();
+        let date = jiff::civil::date(2026, 6, 13);
         let mut missing_repo = snapshot(1_781_337_600);
         missing_repo.servers.insert(
             "s1.example.org".to_string(),
@@ -421,5 +473,287 @@ mod tests {
         assert_eq!(server.worst, Status::FAILED);
         assert_eq!(server.ok_count, 0);
         assert_eq!(server.ok_fraction, 0.0);
+    }
+    fn clock() -> Timestamp {
+        "2026-06-14T12:00:00Z".parse().unwrap()
+    }
+
+    fn store(root: &Path, raw_days: u32) -> Result<HistoryStore> {
+        HistoryStore::open(HistoryConfig {
+            directory: root.to_path_buf(),
+            retention_days_raw: raw_days,
+            retention_days_daily: 90,
+            expected_repositories: vec!["repo".to_owned()],
+        })
+    }
+
+    fn sample(offset: i64) -> Snapshot {
+        let mut sample = snapshot(clock().as_second() + offset);
+        sample
+            .servers
+            .insert("s1".into(), server(Status::FAILED, &["repo"]));
+        sample
+    }
+    fn seed(store: &HistoryStore, snapshots: &[Snapshot]) -> Result<()> {
+        let mut file = File::create(&store.log)?;
+        for snap in snapshots {
+            serde_json::to_writer(&mut file, snap)?;
+            file.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+
+    fn daily(offset: i64) -> DailyRollup {
+        let snap = sample(offset);
+        let day = snap.date().unwrap();
+        roll_up(day, &[snap], &[])
+    }
+
+    #[test]
+    fn retention_only_removes_recognized_expired_files() -> Result<()> {
+        let root = tempdir()?;
+        let store = store(root.path(), 0)?;
+        let valid_old = daily(-99 * DAY);
+        let cutoff = daily(-90 * DAY);
+        let mut unsupported = daily(-98 * DAY);
+        unsupported.v += 1;
+        let mut inconsistent = daily(-97 * DAY);
+        inconsistent.servers.get_mut("s1").unwrap().ok_count = 2;
+        for rollup in [&valid_old, &cutoff, &unsupported, &inconsistent] {
+            fs::write(store.daily_path(rollup.date), serde_json::to_vec(rollup)?)?;
+        }
+        let wrong_date = store.daily.join("2020-01-02.json");
+        fs::write(&wrong_date, serde_json::to_vec(&valid_old)?)?;
+        let mut noncanonical = serde_json::to_value(&valid_old)?;
+        noncanonical["date"] = "2020-01-04T01:00:00+00".into();
+        fs::write(
+            store.daily.join("2020-01-04.json"),
+            serde_json::to_vec(&noncanonical)?,
+        )?;
+        for name in [
+            "000-not-a-rollup.json",
+            "2020-1-01.json",
+            "2020-02-30.json",
+            "2020-02-01.json",
+        ] {
+            fs::write(store.daily.join(name), b"{")?;
+        }
+        fs::create_dir(store.daily.join("2020-01-01.json"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::{ffi::OsStrExt, fs::symlink};
+            let bad_name = store.daily.join(std::ffi::OsStr::from_bytes(b"\xff.json"));
+            assert_eq!(store.daily_date(&bad_name), None);
+            symlink(&wrong_date, store.daily.join("2020-01-03.json"))?;
+        }
+        let before = fs::read_dir(&store.daily)?.count();
+        store.append(&sample(0))?;
+        let view = store.compact_and_rotate(clock(), 90)?.view;
+        assert_eq!(view.daily_count, 1);
+        assert!(store.daily_path(cutoff.date).exists());
+        assert!(!store.daily_path(valid_old.date).exists());
+        assert_eq!(fs::read_dir(&store.daily)?.count(), before - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_retained_rollup_aborts_even_without_overlapping_raw_samples() -> Result<()> {
+        let root = tempdir()?;
+        let store = store(root.path(), 0)?;
+        let mut unsupported = daily(-DAY);
+        unsupported.v += 1;
+        let path = store.daily_path(unsupported.date);
+        store.append(&sample(0))?;
+        for invalid in [b"{".to_vec(), serde_json::to_vec(&unsupported)?] {
+            fs::write(&path, &invalid)?;
+            let err = store.compact_and_rotate(clock(), 90).unwrap_err();
+            assert!(err.to_string().contains("2026-06-13.json"));
+            assert_eq!(fs::read(&path)?, invalid);
+            assert_eq!(raw(&store)?, vec![sample(0)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_records_abort_rotation_without_modifying_the_log() -> Result<()> {
+        let root = tempdir()?;
+        let store = store(root.path(), 0)?;
+        let mut future = sample(-DAY);
+        future.v = 2;
+        let mut invalid_date = sample(-2 * DAY);
+        invalid_date.t = i64::MAX;
+        for bad in [
+            b"{\"v\":2}".to_vec(),
+            serde_json::to_vec(&future)?,
+            serde_json::to_vec(&invalid_date)?,
+        ] {
+            seed(&store, &[sample(-DAY)])?;
+            File::options()
+                .append(true)
+                .open(&store.log)?
+                .write_all(&bad)?;
+            let before = fs::read(&store.log)?;
+            let err = store.compact_and_rotate(clock(), 90).unwrap_err();
+            assert!(err.to_string().contains("line 2"));
+            assert_eq!(fs::read(&store.log)?, before);
+            assert_eq!(fs::read_dir(&store.daily)?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_keeps_cutoff_day_and_separates_unterminated_lines() -> Result<()> {
+        let root = tempdir()?;
+        let store = store(root.path(), 1)?;
+        let midnight = sample(-DAY - DAY / 2);
+        let before_midnight = sample(-DAY - DAY / 2 - 1);
+        let last = sample(-60);
+        seed(&store, &[midnight.clone(), before_midnight])?;
+        File::options()
+            .append(true)
+            .open(&store.log)?
+            .write_all(&serde_json::to_vec(&last)?)?;
+        store.append(&sample(0))?;
+        let view = store.compact_and_rotate(clock(), 90)?.view;
+        assert_eq!((view.raw_count, view.daily_count), (3, 1));
+        let raw = fs::read_to_string(&store.log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<Snapshot>, _>>()?;
+        assert_eq!(raw, [midnight, last.clone(), sample(0)]);
+        assert!(store.daily.join("2026-06-12.json").exists());
+        fs::write(&store.log, serde_json::to_vec(&last)?)?;
+        store.append(&sample(0))?;
+        store.compact_and_rotate(clock(), 90)?;
+        assert_eq!(fs::read_to_string(&store.log)?.lines().count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_requires_the_same_valid_rollup_before_replacing_raw() -> Result<()> {
+        let root = tempdir()?;
+        let store = store(root.path(), 0)?;
+        let mut failed = sample(-DAY + 60);
+        failed.servers.get_mut("s1").unwrap().repos.clear();
+        seed(&store, &[sample(-DAY), failed, sample(-DAY + 120)])?;
+        let original = fs::read(&store.log)?;
+        let path = store.daily.join("2026-06-13.json");
+        let mut wrong_version = daily(-DAY);
+        wrong_version.v = 2;
+        for conflict in [
+            b"{}".to_vec(),
+            serde_json::to_vec(&wrong_version)?,
+            serde_json::to_vec(&daily(-2 * DAY))?,
+            serde_json::to_vec(&daily(-DAY))?,
+        ] {
+            fs::write(&path, &conflict)?;
+            assert!(store.compact_and_rotate(clock(), 90).is_err());
+            assert_eq!(fs::read(&path)?, conflict);
+            assert_eq!(fs::read(&store.log)?, original);
+        }
+        fs::remove_file(&path)?;
+        store.append(&sample(0))?;
+        store.compact_and_rotate(clock(), 90)?;
+        let rollup = fs::read(&path)?;
+        // Simulate interruption after the daily file was committed.
+        fs::write(&store.log, &original)?;
+        store.append(&sample(0))?;
+        let view = store.compact_and_rotate(clock(), 90)?.view;
+        assert_eq!((view.raw_count, view.daily_count), (1, 1));
+        assert_eq!(fs::read(&path)?, rollup);
+        assert_eq!(fs::read_to_string(&store.log)?.lines().count(), 1);
+        assert_eq!(
+            derive(&view, clock(), 2).servers["s1"]
+                .uptime
+                .observed_samples_90d,
+            4
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinks_and_creates_private_logs() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempdir()?;
+        let store = store(root.path(), 0)?;
+        store.append(&sample(0))?;
+        store.compact_and_rotate(clock(), 90)?;
+        assert_eq!(
+            fs::metadata(&store.log)?.permissions().mode() & 0o777,
+            0o600
+        );
+        seed(&store, &[sample(-DAY)])?;
+        let path = store.daily.join("2026-06-13.json");
+        let outside = root.path().join("outside");
+        let bytes = serde_json::to_vec(&daily(-DAY))?;
+        fs::write(&outside, &bytes)?;
+        symlink(&outside, &path)?;
+        assert!(store.compact_and_rotate(clock(), 90).is_err());
+        assert!(path.is_symlink());
+        fs::remove_file(&store.log)?;
+        symlink(&outside, &store.log)?;
+        assert!(store.append(&sample(0)).is_err());
+        fs::remove_file(&store.log)?;
+        fs::hard_link(&outside, &store.log)?;
+        assert!(store.append(&sample(0)).is_err());
+        assert_eq!(fs::read(&outside)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_and_daily_agree_on_serving_and_disk_sample_times() -> Result<()> {
+        let root = tempdir()?;
+        let mut store = store(root.path(), 90)?;
+        let mut healthy = sample(-DAY);
+        let original = healthy.t - 3600;
+        healthy.ext = Some(SnapshotExt {
+            s1_disk_bytes: 500,
+            sampled_at: Some(original),
+        });
+        let mut stale = sample(-DAY + 60);
+        stale.ext = Some(SnapshotExt {
+            s1_disk_bytes: 600,
+            sampled_at: Some(original - 60),
+        });
+        stale.servers.get_mut("s1").unwrap().repos.clear();
+        let mut maintenance = sample(-DAY + 120);
+        maintenance.servers.get_mut("s1").unwrap().s = Status::MAINTENANCE;
+        let mut legacy = sample(-100);
+        legacy.ext = Some(SnapshotExt {
+            s1_disk_bytes: 222,
+            sampled_at: None,
+        });
+        seed(&store, &[maintenance, healthy, stale, legacy.clone()])?;
+        store.append(&sample(-1))?;
+        let raw = store.compact_and_rotate(clock(), 7)?.view;
+        let raw_summary = derive(&raw, clock(), 2);
+        let yesterday = &raw_summary.servers["s1"].bars[0];
+        assert_eq!(yesterday.s, "MAINTENANCE");
+        assert_eq!(yesterday.transitions, 2);
+        assert_eq!(yesterday.ok_fraction, Some(1.0 / 3.0));
+        store.cfg.retention_days_raw = 0;
+        store.append(&sample(0))?;
+        let compacted = store.compact_and_rotate(clock(), 7)?.view;
+        let derived = derive(&compacted, clock(), 2);
+        let server = &derived.servers["s1"];
+        assert_eq!(
+            serde_json::to_value(&server.bars[0])?,
+            serde_json::to_value(yesterday)?
+        );
+        assert_eq!(server.uptime.observed_samples_90d, 6);
+        assert!(!raw.has_rolled_samples_90d(clock()));
+        assert!(compacted.has_rolled_samples_90d(clock()));
+        assert!(server.incidents_90d.is_empty());
+        assert!(compacted
+            .disk_points()
+            .any(|p| p.t == original && p.bytes == 500));
+        assert!(compacted
+            .disk_points()
+            .any(|p| p.t == legacy.t && p.bytes == 222));
+        let file = store.daily.join("2026-06-13.json");
+        let rollup: DailyRollup = serde_json::from_slice(&fs::read(file)?)?;
+        assert_eq!(rollup.ext.unwrap().s1_disk_bytes_max, 600);
+        Ok(())
     }
 }

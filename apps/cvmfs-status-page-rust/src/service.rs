@@ -1,11 +1,10 @@
 use actix_web::{web, App, HttpServer};
 use anyhow::{Context, Result};
-use chrono::Utc;
 use clap::Parser;
 use futures::FutureExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use status_application::{
-    config::ConfigManager,
     publication::{Operations, PublishedSite},
     Generator, OutputPaths,
 };
@@ -50,6 +49,9 @@ pub struct ServiceArgs {
     trends_json_output_file: Option<String>,
     #[arg(long, num_args=0..=1, default_missing_value="true")]
     prometheus_metrics: Option<bool>,
+    /// Omit Grafana settings, history paths and server contacts from status output.
+    #[arg(long, num_args=0..=1, default_missing_value="true")]
+    redact_metadata: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -66,6 +68,7 @@ struct Settings {
     trends_output_file: String,
     trends_json_output_file: String,
     prometheus_metrics: bool,
+    redact_metadata: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -82,6 +85,7 @@ impl Default for Settings {
             trends_output_file: "trends.html".into(),
             trends_json_output_file: "trends.json".into(),
             prometheus_metrics: false,
+            redact_metadata: false,
         }
     }
 }
@@ -105,7 +109,8 @@ impl ServiceArgs {
             json_output_file,
             trends_output_file,
             trends_json_output_file,
-            prometheus_metrics
+            prometheus_metrics,
+            redact_metadata
         );
         if let Some(path) = &self.override_directory {
             settings.override_directory = Some(path.clone());
@@ -131,11 +136,8 @@ impl ServiceArgs {
 }
 pub async fn run(args: ServiceArgs) -> Result<()> {
     let settings = args.settings()?;
-    let config = ConfigManager::new(
-        args.configuration
-            .to_str()
-            .context("invalid configuration path")?,
-    )?;
+    let config = crate::load_config(&args.configuration)?;
+    let source = NetworkSource::new(&config, settings.redact_metadata)?;
     let paths = OutputPaths::new(
         settings.output_file.clone(),
         settings.json_output_file.clone(),
@@ -143,21 +145,15 @@ pub async fn run(args: ServiceArgs) -> Result<()> {
         settings.trends_json_output_file.clone(),
         settings.prometheus_metrics,
     )?;
-    let presentation = Arc::new(Presentation::embedded(
-        paths.clone(),
-        settings.override_directory.as_deref(),
-    )?);
-    let registered = presentation.registered_paths(config.get_config().history.enabled);
+    let presentation = Arc::new(
+        Presentation::embedded(paths.clone(), settings.override_directory.as_deref())?
+            .with_redacted_metadata(settings.redact_metadata),
+    );
+    let registered = presentation.registered_paths(config.config().history.enabled);
     let not_found_page = presentation.not_found_page()?;
     let compatibility = presentation.compatibility(&config);
     let store = crate::storage(&settings.state_directory, &config)?;
-    let generator = Generator::new(
-        config.clone(),
-        store,
-        Arc::new(NetworkSource::new(config)),
-        presentation,
-        compatibility,
-    );
+    let generator = Generator::new(config, store, Arc::new(source), presentation, compatibility);
     let site = PublishedSite::default();
     let recover = generator.clone();
     if let Some(bundle) = tokio::task::spawn_blocking(move || recover.recover()).await?? {
@@ -209,7 +205,7 @@ pub async fn run(args: ServiceArgs) -> Result<()> {
         "public={}, operational={}, started={}",
         settings.public_address,
         settings.operational_address,
-        Utc::now()
+        Timestamp::now()
     );
     let mut worker_finished = false;
     let result = tokio::select! {
@@ -342,7 +338,7 @@ mod tests {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
-    use status_application::{Evaluation, Observations, Renderer, Source};
+    use status_application::{config::ConfigManager, Evaluation, Observations, Renderer, Source};
     use status_storage::{Artifact, PublicBundle, PublicPath};
     use std::{
         collections::BTreeMap,
@@ -386,7 +382,7 @@ mod worker_tests {
             anyhow::ensure!(!self.fail, "injected renderer failure");
             Ok(PublicBundle::new(
                 compatibility.into(),
-                Utc::now().timestamp(),
+                Timestamp::now().as_second(),
                 BTreeMap::from([(
                     PublicPath::new("index.html")?,
                     Artifact::new("text/html", b"complete".to_vec())?,

@@ -17,6 +17,14 @@ webhooks support independent grace and retry policies. The `status-feed` example
 shows how another project can use these packages without CVMFS dependencies.
 These APIs remain unpublished; the CVMFS service keeps its existing behavior.
 
+## Unreleased changes
+
+This checkout uses scraper 0.2.1. Both binaries preserve the release's public
+status fields by default. The new [metadata filter](docs/json-outputs.md#optional-metadata-filter)
+and [separate static state directory](docs/compatibility.md#separating-static-state)
+are opt-in. See the [review and verification notes](docs/review-2026-12-26.md)
+for operational changes, including stricter startup checks.
+
 ## Current release
 
 [v0.0.3](https://github.com/EESSI/cvmfs-status-page-rust/releases/tag/v0.0.3)
@@ -266,7 +274,7 @@ which repositories to scrape from each server. If set to `true`, only the
 repositories explicitly listed as `repositories` in the configuration will be
 scraped (and `ignored_repositories` will have no meaning). If set to `false`,
 the scraper will also consider repositories detected from the server itself (if
-applicable), filtered by `ignored_repositores`. The default is `false`.
+applicable), filtered by `ignored_repositories`. The default is `false`.
 
 ## Usage
 
@@ -283,7 +291,13 @@ Run the binary with the desired options:
 --destination, -d: Destination directory for the generated status page.
   Default is the current directory.
 --configuration, -c: Path to the configuration file. Default is config.json.
---show-config, -s: Show the configuration and exit.
+--show-config, -s: Show the full configuration locally and exit.
+--check-config: Validate configuration, rules and output paths without writing
+  files or making network requests.
+--state-directory: Keep editable templates, history and durable state here.
+  Defaults to the destination directory.
+--redact-metadata: Omit Grafana settings, the history directory and server
+  contact details from status JSON and the status template.
 --force-resource-creation, -f: Force overwrite of existing files.
 --output-file, -o: Filename for the generated status page. Default is index.html.
 --json-output-file, -j: Filename for the generated JSON status.
@@ -301,6 +315,15 @@ Run the binary with the desired options:
 ./cvmfs-status-page-rust -d ./output -c ./config.json -o status.html -j status.json
 ```
 
+For a new static site built from this checkout, use a private state directory
+and serve only the public destination. Run the same command without
+`--check-config` to generate the site.
+
+```sh
+./target/release/cvmfs-status-page-rust --configuration ./config.json \
+  --destination ./public --state-directory ./private --redact-metadata --check-config
+```
+
 ## Logging
 
 Set the RUST_LOG environment variable to your desired log level for logging. For
@@ -312,17 +335,23 @@ RUST_LOG=info ./cvmfs-status-page-rust -c config.json
 
 ## Resources
 
-Resources such as images, fonts, CSS, JS, and templates will be populated into
-the destination directory from the binary if missing. These resources can be
+The generator installs missing images, fonts, CSS and scripts in the destination.
+Editable templates live in the state directory under `templates/`. These resources can be
 edited locally as their existence will prevent recreation. To reinstall the
 shipped versions, use `--force-resource-creation`. This overwrites customizations.
-Use regular files in the destination's template tree; symlinked entries are
+Use regular files in the template tree; symlinked entries are
 rejected. See [template compatibility](docs/compatibility.md#output-paths-and-custom-templates).
+
+The v1 trends template still loads Chart.js from jsDelivr. The bundled script
+falls back to local Chart.js 4.6.4 when the CDN is unavailable. To avoid the
+external request, remove the jsDelivr script element from your copy of
+`templates/trends.html`. Keep the local `trends.js` script. The fonts and icon
+stylesheets ship with the site.
 
 ## History and Trends
 
-History is enabled by default and stored under `history/` inside the destination
-directory. Add `"history": { "enabled": false }` to opt out. When enabled, the
+History is enabled by default and stored under `history/` inside the state
+directory, which defaults to the destination for static exports. Add `"history": { "enabled": false }` to opt out. When enabled, the
 generator writes `history/snapshots.jsonl`, compact daily rollups,
 `history.json`, derived uptime/incident fields in `status.json`, and history
 bars on the status page. Raw samples are retained for 90 days by default.
@@ -358,7 +387,7 @@ Example `external_metrics` block (added at the top level of `config.json`):
 "external_metrics": {
   "kind": "grafana",
   "url": "https://grafana.example.org",
-  "datasource_uid": "<prometheus-datasource-uid>",
+  "datasource_uid": "prometheus-datasource-uid",
   "token_env": "GRAFANA_TOKEN",
   "timeout_seconds": 10,
   "stratum1_disk_usage": {
@@ -382,14 +411,17 @@ export GRAFANA_TOKEN='glsa_...'
 Field reference:
 
 - `kind`: must be `"grafana"` (currently the only supported source).
-- `url`: Grafana base URL. Requests are sent to
+- `url`: HTTPS Grafana base URL with an optional reverse proxy path. Requests
+  use a 4 MiB response limit and do not follow redirects. Plain HTTP only works
+  for numeric loopback addresses, where the client bypasses proxies and never
+  reads or sends the token. HTTPS requests go to
   `{url}/api/datasources/proxy/uid/{datasource_uid}/api/v1/query_range` with
   `Authorization: Bearer $token`.
-- `datasource_uid`: UID of the Prometheus/Mimir datasource inside Grafana
-  (Connections → Data sources → your datasource; the UID is in the URL).
+- `datasource_uid`: Grafana datasource UID from the datasource URL. Use 1–40
+  ASCII letters, digits, hyphens or underscores.
 - `token_env`: name of the environment variable that holds the Grafana API
-  token. The variable name is your choice as long as the exported variable
-  matches.
+  token. Use a portable variable name with ASCII letters, digits or underscores.
+  The first character must be a letter or underscore.
 - `timeout_seconds`: per-request timeout. Defaults to `10`.
 - `stratum1_disk_usage.query`: PromQL query returning bytes. The literal
   substring `{instance_regex}` is replaced with `instance_regex` before the
@@ -420,7 +452,7 @@ For servers that are set to or detected as CVMFS, the scraper will scrape the
 union of the detected and configured repositories, applying exclusions, unless
 `limit_scraping_to_repositories` selects only the configured list.
 
-Collection uses crates.io `cvmfs_server_scraper` 0.1.0. Legacy `hostname` entries
+Collection uses crates.io `cvmfs_server_scraper` 0.2.1. Legacy `hostname` entries
 still use HTTP; `endpoint` accepts a final HTTP(S) origin with an optional port.
 Redirects are disabled. Partial repository failures remain visible alongside
 successful observations, and missing publication times remain unknown. Review
@@ -465,8 +497,8 @@ Missing scrape results do not renew deadlines, and newly added S1s share the
 known revision deadlines.
 
 Revision observations are atomically saved to `replication-state.json` in the
-destination directory, independently of history collection. Preserve the file
-between runs: deleting it or changing destinations starts fresh observations.
+state directory, independently of history collection. Preserve this file when
+changing locations so existing deadlines carry over.
 Run only one generator at a time per destination. If the state cannot be read or
 saved, the generator logs a warning and uses immediate revision checks for that
 run. Invalid state is preserved for inspection. Setting grace to `0` skips access
@@ -495,16 +527,16 @@ There are four supported status conditions that are evaluated:
 - `stratum1_servers`: The status for stratum1 servers.
 - `sync_servers`: The status for sync servers.
 
-Each of these status conditions can have any number of rules associated with
-them, each with a `status` key that can be set to `OK`, `DEGRADED`, `WARNING`,
-or `FAILED`. The rules are evaluated in order, and the first matching rule will
-set the status for the condition in question.
+Each group must occur once and contain at least one condition. Conditions pair a
+`status` with a boolean [Rhai](https://rhai.rs) expression in `when`. The first
+matching condition wins. A group with no match reports `FAILED`.
 
-Rules for conditions are evaluated using [Rhai](https://rhai.rs), and are
-evaluated in order. The first matching rule will set the given status for the
-case in question. All condition groups use the same variable scope, so these
-variables are valid in rules for `eessi_status`, `stratum0_servers`,
-`stratum1_servers`, and `sync_servers`:
+Both binaries compile the rules once at startup and check every condition
+against an empty set of observations. Unknown names, non-boolean results and
+errors such as division by zero fail startup. Guard ratios with a count check,
+for example `stratum1_total > 0 && stratum1_ok * 2 >= stratum1_total`. Evaluation
+has an operation budget and disables dynamic `eval`. All groups share the
+variables below.
 
 ### Repository related
 

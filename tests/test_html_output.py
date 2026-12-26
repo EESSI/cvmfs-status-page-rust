@@ -8,12 +8,15 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import threading
 import unittest
 from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# Keep a live Grafana fixture inside the requested window even as the tests age.
+METRIC_TS = int(time.time()) // 86400 * 86400 - 3600
 REPOSITORIES = ["zeta.test", "alpha.test"]
 SERVERS = {
     "s0.test": "Stratum0",
@@ -63,14 +66,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
     def fixture_response(self, host, path):
         scenario = self.server.scenario
-        if host == "metrics.test" and path == (
+        if host in (None, "metrics.test", "127.0.0.1") and path == (
             "/api/datasources/proxy/uid/fixture/api/v1/query_range"
         ):
+            if scenario.name == "grafana_fallback":
+                return 403, "Grafana unavailable"
+            # Preserve the original source timestamp for --write-fixtures.
+            observed_at = 1781740800 if host == "metrics.test" else METRIC_TS
             return 200, {
                 "status": "success",
                 "data": {
                     "resultType": "matrix",
-                    "result": [{"metric": {}, "values": [[1781740800, "1048576"]]}],
+                    "result": [{"metric": {}, "values": [[observed_at, "1048576"]]}],
                 },
             }
         if host not in SERVERS:
@@ -119,7 +126,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
 class HtmlOutputComparison(unittest.TestCase):
     maxDiff = None
 
-    def configuration(self, scenario):
+    def configuration(self, scenario, metrics_url="http://metrics.test"):
         config = json.loads((ROOT / "config.json").read_text())
         config["meta"]["title"] = "EESSI <status> & \"Å/雪\" 'test'"
         config["meta"]["contact_email"] = "ops+o'hara@example.test"
@@ -136,7 +143,7 @@ class HtmlOutputComparison(unittest.TestCase):
         if scenario.external:
             config["external_metrics"] = {
                 "kind": "grafana",
-                "url": "http://metrics.test",
+                "url": metrics_url,
                 "datasource_uid": "fixture",
                 "token_env": "HTML_COMPARISON_TOKEN",
                 "stratum1_disk_usage": {
@@ -208,7 +215,6 @@ class HtmlOutputComparison(unittest.TestCase):
             with self.subTest(scenario=scenario.name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 config = root / "config.json"
-                config.write_text(json.dumps(self.configuration(scenario)))
                 with FixtureServer(("127.0.0.1", 0), FixtureHandler) as server:
                     server.scenario = scenario
                     server.unexpected = []
@@ -216,6 +222,7 @@ class HtmlOutputComparison(unittest.TestCase):
                     thread.start()
                     try:
                         proxy = f"http://127.0.0.1:{server.server_port}"
+                        config.write_text(json.dumps(self.configuration(scenario, proxy)))
                         expected = self.render(
                             self.reference_binary, self.reference_root, root / "reference",
                             config, scenario, proxy,

@@ -35,14 +35,14 @@ Derived server reliability gauges are emitted only when history is enabled and d
 - `server_uptime_pct_30d`: fraction of observed samples that were serving successfully in the last 30 days.
 - `server_uptime_pct_90d`: fraction of observed samples that were serving successfully in the last 90 days.
 - `server_longest_outage_seconds_90d`: longest observed outage duration in the last 90 days.
-- `server_mttr_seconds_90d`: mean time to recovery in seconds for incidents in the last 90 days. This individual metric is omitted for servers with no incidents.
+- `server_mttr_seconds_90d`: mean time to recovery in seconds for completed incidents in the last 90 days. This gauge is omitted when there are no observed recoveries. Incident boundaries require retained raw observations.
 
 Derived repository trend gauges are emitted only when history is enabled and derived history data loads successfully for the run. They use the `repository` label. Individual metrics are omitted when the required lag or revision samples are not available.
 
 - `repo_sync_lag_seconds_p50_30d`: p50 Stratum 1 sync lag against Stratum 0 in the last 30 days.
 - `repo_sync_lag_seconds_p95_30d`: p95 Stratum 1 sync lag against Stratum 0 in the last 30 days.
 - `repo_sync_lag_seconds_max_30d`: maximum Stratum 1 sync lag against Stratum 0 in the last 30 days.
-- `repo_revisions_per_week_30d`: observed repository revision rate over the last 30 days.
+- `repo_revisions_per_week_30d`: observed repository revision rate over the last 30 days. A change in reference source or a revision reset suppresses this gauge. Replica divergence alone does not count as a publication.
 
 ## Example
 

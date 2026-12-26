@@ -46,6 +46,14 @@ working directory. The operational settings never appear in `status.json.config`
 | `trends_output_file` / `--trends-output-file` | `trends.html` |
 | `trends_json_output_file` / `--trends-json-output-file` | `trends.json` |
 | `prometheus_metrics` / `--prometheus-metrics` | `false` |
+| `redact_metadata` / `--redact-metadata` (unreleased) | `false` |
+
+By default `status.json.config` includes status settings such as rules, history
+paths and Grafana queries. [Metadata filtering](json-outputs.md#optional-metadata-filter)
+removes selected operator and contact data while preserving the effective
+rules and thresholds. A service started with filtering enabled cannot recover a
+previous unfiltered generation. Wait for a fresh publication before routing
+public traffic to it.
 
 Intervals accept 1–86400 seconds; collection deadlines and shutdown grace accept
 1–3600 seconds. Use `--prometheus-metrics=false` to override a file setting.
@@ -126,7 +134,8 @@ matching the existing frontend protocol.
 Rendering and publication failures retain the previous public bundle. On restart,
 the service restores a compatible committed bundle before starting collection,
 without rewriting its timestamps. Compatibility covers status configuration,
-public paths, metrics selection, renderer identity, templates and public resources.
+public paths, metadata filtering, metrics selection, renderer identity, templates
+and public resources.
 Incomplete staging directories are ignored. The previous committed generation and
 backup manifest support recovery from a corrupt newest generation or manifest.
 Two committed generations are retained; failed staging is cleaned up after a

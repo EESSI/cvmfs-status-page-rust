@@ -1,5 +1,5 @@
 //! Immutable publication snapshots and runtime diagnostics for readers.
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Serialize;
 use std::sync::{Arc, RwLock};
 
@@ -39,11 +39,11 @@ impl Operations {
     pub fn attempt(&self) {
         let mut s = self.state.write().unwrap_or_else(|e| e.into_inner());
         s.attempts += 1;
-        s.last_attempt = Some(Utc::now().timestamp());
+        s.last_attempt = Some(Timestamp::now().as_second());
     }
     pub fn success(&self, degraded: bool) {
         let mut s = self.state.write().unwrap_or_else(|e| e.into_inner());
-        s.last_publication = Some(Utc::now().timestamp());
+        s.last_publication = Some(Timestamp::now().as_second());
         s.consecutive_failures = 0;
         s.storage_degraded = degraded;
     }
@@ -64,10 +64,10 @@ impl Operations {
     pub fn report(&self) -> serde_json::Value {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
         let generated_at = self.site.current().map(|b| b.generated_at());
-        let age = generated_at.map(|t| Utc::now().timestamp().saturating_sub(t).max(0));
+        let age = generated_at.map(|t| Timestamp::now().as_second().saturating_sub(t).max(0));
         let last_publication = state.last_publication.or(generated_at);
         let stale = last_publication.is_none_or(|t| {
-            Utc::now().timestamp().saturating_sub(t).max(0) as u64
+            Timestamp::now().as_second().saturating_sub(t).max(0) as u64
                 >= self.interval.saturating_mul(3)
         });
         serde_json::json!({"ready": self.ready(), "freshness_degraded": stale, "publication_age_seconds": age, "runtime": state, "settings": self.settings})
@@ -78,8 +78,8 @@ impl Operations {
             .site
             .current()
             .map(|b| {
-                Utc::now()
-                    .timestamp()
+                Timestamp::now()
+                    .as_second()
                     .saturating_sub(b.generated_at())
                     .max(0)
             })

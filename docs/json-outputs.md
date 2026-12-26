@@ -72,6 +72,32 @@ boundary per repository. Version 1 timer files migrate automatically, retaining
 the earliest known lag per repository for the first S0 observation after
 migration.
 
+### Optional metadata filter
+
+By default, both binaries still publish the effective status configuration,
+including the Grafana URL, datasource UID, token **variable name**, PromQL,
+history path and ordered rules. Server metadata can include contacts and
+arbitrary custom fields. Treat these inputs as public. The token value comes
+from the environment and is never a configuration field.
+
+For a limited view, enable `--redact-metadata` on either binary or set
+`redact_metadata` in the service settings. This also filters the status template
+context. Review custom templates and clients before switching.
+
+| Field | With filtering enabled |
+| --- | --- |
+| `config.rules` | All IDs, descriptions and ordered status/when conditions remain available. |
+| Servers, repository selection and grace | Roles, backends, configured and ignored names, selection mode and grace seconds remain available. |
+| `config.history` | Enabled flag, retention and bucket length remain. The directory is omitted. |
+| `config.external_metrics` | Omitted. The charts still use the configured source. |
+| Server `metadata` in all four lists | Only schema, OS, CVMFS version, GeoDB update and organisation fields remain. |
+| Page metadata | Title, public contact email and page links remain available. |
+
+This option does not anonymize the site. Do not put secrets in names,
+descriptions, rules or the page contact. `--show-config` always prints the
+complete local status configuration. An existing unfiltered service bundle
+is ineligible for recovery after switching modes.
+
 ## `history.json`
 
 `history.json` is the public derived history summary. It is written when history
@@ -89,8 +115,8 @@ Each server entry contains:
 
 - `server_type`: `stratum0`, `stratum1`, or `syncserver`.
 - `uptime`: 30-day and 90-day uptime fractions, observed sample counts, last
-  OK/failure timestamps when known, longest outage, and MTTR when incidents
-  exist.
+  OK/failure timestamps when known, longest outage, and MTTR when one or more
+  incidents have ended.
 - `bars`: daily status bars with date `d`, status `s`, optional `ok_fraction`,
   and transition count.
 - `incidents_90d`: incidents with start, optional end, duration, and status.
@@ -102,6 +128,17 @@ Each repository entry contains:
 - `revisions_per_week_30d` when enough revision samples exist.
 - `revision_series`, an array of `{ "t": <unix seconds>, "r": <revision> }`
   points.
+
+Daily bars follow `bucket_window_days`. Uptime uses independent rolling 30-day
+and 90-day windows, including complete daily rollups when available. Incident
+boundaries and recovery times require raw observations. Short raw retention
+limits that coverage. Open incidents contribute to the longest outage but do
+not contribute to mean recovery time.
+
+The chart retains every distinct revision observed at a timestamp. The rate
+uses one consistent source per repository, preferring the first successful
+configured Stratum 0 and otherwise the highest replica revision. A source
+change or revision rollback suppresses the rate for that window.
 
 Internal persisted history files are separate from this public summary.
 `history/snapshots.jsonl` stores raw samples, and `history/daily/*.json` stores
@@ -131,5 +168,13 @@ When present, `external_metrics` contains:
 - `sampled_at`: timestamp of the latest disk usage sample, when available.
 - `fallback_from_history`: true when persisted history samples were used because
   live external metrics were unavailable.
-- `stratum1_disk_usage`: bytes-based current value, 52-week maximum,
-  human-readable values, and a timestamped byte series.
+- `stratum1_disk_usage` contains the current value and peak, their display
+  strings and the timestamped byte series. The v1 names `max_bytes_52w` and
+  `max_human_52w` refer to the requested range. Nondefault ranges also include
+  `range_weeks`. Its absence means 52 weeks.
+
+Use `sampled_at` to determine data age. A fetch can return an older measurement.
+Repeated measurements at the same source timestamp produce one point, with
+live observations winning ties. Older stored records without source timestamps
+use their original recording time. Empty or out-of-range results use retained
+observations when available.

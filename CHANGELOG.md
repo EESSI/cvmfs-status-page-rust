@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Offline `--check-config` and optional `--state-directory` for static exports.
+- Opt-in `--redact-metadata` for the generator and HTTP service. The default
+  preserves v1 configuration, server metadata and custom template inputs.
+
+### Changed
+
+- Upgrade to `cvmfs_server_scraper` 0.2.1 and Jiff, refresh workspace dependencies
+  and browser assets, pin CI actions and isolate release write permissions.
+- Compile and validate Rhai conditions once. Require HTTPS for authenticated
+  Grafana requests, disable redirects and bound responses.
+- Reject unsafe output and storage paths before publication. Relative history
+  paths must stay within state. Use absolute paths for external stores.
+- Read history once per run. Preserve malformed rows for inspection, protect
+  unrecognized rollups and report failed history updates to cron.
+
+### Fixed
+
+- Separate uptime windows from chart length, count only recovered incidents in
+  MTTR and avoid counting stationary replica lag as publication activity.
+- Preserve Grafana observation times across rotation and fallback. Remove
+  synthetic points without changing the v1 peak keys.
+- Keep all distinct chart revisions and select the first successful configured
+  origin for each repository when calculating grace, lag and publication rates.
+
 ## [0.0.3] - 2026-11-05
 
 ### Added

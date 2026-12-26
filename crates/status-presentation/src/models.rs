@@ -1,8 +1,12 @@
 use crate::templating::{RepoStatus, ServerStatus, StatusInfo};
+use anyhow::Context;
 use serde::Serialize;
+use serde_json::Value;
 use status_application::config::ConfigFile;
+use status_domain::derived::{RepoDerived, ServerDerived};
 pub use status_domain::models::*;
 use status_domain::observations::ServerType;
+use std::collections::BTreeMap;
 #[derive(Serialize)]
 pub struct StatusPageData {
     pub title: String,
@@ -30,6 +34,67 @@ pub struct StatusPageData {
     pub asset_base_url: String,
 }
 
+/// Apply the opt-in v1 field allowlists. Fail closed if a status list or
+/// configuration section changes shape and can no longer be filtered.
+pub(crate) fn redacted_status(status: &impl Serialize) -> anyhow::Result<Value> {
+    let mut data = serde_json::to_value(status)?;
+    let config = data
+        .get_mut("config")
+        .and_then(Value::as_object_mut)
+        .context("missing status configuration")?;
+    config.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "meta"
+                | "servers"
+                | "repositories"
+                | "ignored_repositories"
+                | "limit_scraping_to_repositories"
+                | "replication_grace_seconds"
+                | "rules"
+                | "history"
+        )
+    });
+    let history = config
+        .get_mut("history")
+        .and_then(Value::as_object_mut)
+        .context("missing history settings")?;
+    history.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "enabled" | "retention_days_raw" | "retention_days_daily" | "bucket_window_days"
+        )
+    });
+
+    for path in [
+        "/servers",
+        "/stratum0/servers",
+        "/stratum1/servers",
+        "/syncservers/servers",
+    ] {
+        let servers = data
+            .pointer_mut(path)
+            .and_then(Value::as_array_mut)
+            .with_context(|| format!("missing server list {path}"))?;
+        for server in servers {
+            let metadata = server
+                .get_mut("metadata")
+                .context("missing metadata field")?;
+            if let Value::Object(fields) = metadata {
+                fields.retain(|key, value| match key.as_str() {
+                    "schema_version" => value.is_null() || value.is_u64(),
+                    "os_id" | "os_version_id" | "os_pretty_name" | "cvmfs_version"
+                    | "last_geodb_update" | "organisation" => value.is_null() || value.is_string(),
+                    _ => false,
+                });
+            } else {
+                *metadata = Value::Null;
+            }
+        }
+    }
+    Ok(data)
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct HistoryMeta {
     pub url: String,
@@ -44,33 +109,12 @@ pub struct HistoryMeta {
 }
 
 #[derive(Debug, Serialize, Clone)]
-pub struct HistoryJson {
+pub struct HistoryJson<'a> {
     pub v: u8,
     pub generated_at: i64,
     pub bucket_window_days: u32,
-    pub servers: std::collections::BTreeMap<String, HistoryServerJson>,
-    pub repositories: std::collections::BTreeMap<String, HistoryRepoJson>,
-}
-
-#[derive(Debug, Serialize, Clone)]
-pub struct HistoryServerJson {
-    pub server_type: String,
-    pub uptime: ServerUptime,
-    pub bars: Vec<HistoryBar>,
-    pub incidents_90d: Vec<Incident>,
-}
-
-#[derive(Debug, Serialize, Clone, Default)]
-pub struct HistoryRepoJson {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sync_lag_p50_30d: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sync_lag_p95_30d: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sync_lag_max_30d: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revisions_per_week_30d: Option<f64>,
-    pub revision_series: Vec<RevisionPoint>,
+    pub servers: &'a BTreeMap<String, ServerDerived>,
+    pub repositories: &'a BTreeMap<String, RepoDerived>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -106,25 +150,11 @@ pub struct DiskUsageJson {
     pub current_human: String,
     pub max_bytes_52w: u64,
     pub max_human_52w: String,
+    // Keep the v1 default payload stable. The legacy peak keys refer to the
+    // requested window even when that window differs from 52 weeks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_weeks: Option<u32>,
     pub series: Vec<DiskUsagePoint>,
-}
-
-pub trait HasStatusField {
-    fn status(&self) -> Status;
-}
-
-pub trait StatusLevel: HasStatusField {
-    fn level(&self) -> i32 {
-        let status = self.status();
-
-        match status {
-            Status::OK => 0,
-            Status::DEGRADED => 1,
-            Status::WARNING => 2,
-            Status::FAILED => 3,
-            Status::MAINTENANCE => 9,
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -143,37 +173,13 @@ pub struct StratumStatus {
     pub servers: Vec<ServerStatus>,
 }
 
-impl HasStatusField for StratumStatus {
-    fn status(&self) -> Status {
-        self.status
-    }
-}
-
-impl HasStatusField for EESSIStatus {
-    fn status(&self) -> Status {
-        self.status
-    }
-}
-
-impl HasStatusField for RepoStatus {
-    fn status(&self) -> Status {
-        self.status
-    }
-}
-
-impl StatusLevel for StratumStatus {}
-impl StatusLevel for EESSIStatus {}
-impl StatusLevel for RepoStatus {}
-
-// Ensure that Legend, RepoStatus, and ServerStatus are also derived from Serialize
-
 pub trait ServerPresentation {
     fn to_server_status(&self) -> ServerStatus;
 }
 impl ServerPresentation for Server {
     fn to_server_status(&self) -> ServerStatus {
         ServerStatus {
-            name: self.hostname.clone().to_string(),
+            name: self.hostname.to_string(),
             failed_repositories: self.failed_repositories.clone(),
             status: self.status,
             metadata: self.metadata.clone(),
@@ -207,23 +213,21 @@ impl StatusPresentation for StatusManager {
         self.servers.iter().map(Server::to_server_status).collect()
     }
     fn get_server_status_for_all_by_type(&self, server_type: ServerType) -> Vec<ServerStatus> {
-        self.get_by_type(server_type)
-            .into_iter()
+        self.servers
+            .iter()
+            .filter(|server| server.server_type == server_type)
             .map(Server::to_server_status)
             .collect()
     }
     fn details_repositories(&self) -> Vec<RepoStatus> {
-        let mut repos: Vec<RepoStatus> = Vec::new();
-
-        for (name, status) in self.get_status_per_unique_repo() {
-            repos.push(RepoStatus {
-                name,
-                status,
-                revision_class: status.class().to_string(),
+        self.repositories()
+            .iter()
+            .map(|repo| RepoStatus {
+                name: repo.name.clone(),
+                status: repo.status,
+                revision_class: repo.status.class().to_string(),
                 snapshot_class: Status::OK.class().to_string(),
-            });
-        }
-
-        repos
+            })
+            .collect()
     }
 }

@@ -69,7 +69,7 @@ impl Manifest {
         ttl: u32,
     ) -> Result<Self> {
         ensure!(
-            timestamp.is_none_or(|t| t >= 0 && chrono::DateTime::from_timestamp(t, 0).is_some()),
+            timestamp.is_none_or(|t| t >= 0 && jiff::Timestamp::from_second(t).is_ok()),
             "invalid repository facts"
         );
         Ok(Self {
