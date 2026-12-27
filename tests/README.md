@@ -182,3 +182,16 @@ Webhook tests exercise Slack and Mattermost payloads against loopback fixtures;
 they never contact configured external destinations. `status-feed` integration
 tests run outside the checkout. Build-context tests also reject dependencies from
 generic crates to CVMFS collection and from storage contracts to orchestration.
+
+## Offline history benchmark
+
+Run `cargo build --release --locked` and `python3 -B scripts/benchmark-history.py`
+from the repository root on macOS or Linux. The benchmark seeds four synthetic
+hosts and three repositories in a temporary store for each sample count. It
+disables network collection and includes startup, history processing, rendering,
+durable commit and static export. Each JSON line reports six measurements.
+The medians exclude the first run, which installs resources and creates the
+first generation. Compare wall time, CPU, peak RSS and the byte counts for the
+private generation, full history and history requested by the built-in page.
+Filesystem flush latency can vary considerably. These timings exclude network
+traffic and HTTP request handling.

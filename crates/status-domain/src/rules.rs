@@ -87,7 +87,10 @@ impl Rules {
                         return *status;
                     }
                     Ok(false) => {}
-                    Err(e) => warn!("rule '{id}', condition {} failed: {e}", index + 1),
+                    Err(e) => {
+                        warn!("rule '{id}', condition {} failed: {e}", index + 1);
+                        return Status::FAILED;
+                    }
                 }
             }
             Status::FAILED

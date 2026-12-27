@@ -825,6 +825,49 @@ mod tests {
     }
 
     #[test]
+    fn example_stratum1_thresholds_count_only_healthy_servers() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../config.json")).unwrap();
+        let groups: Vec<Rule> = serde_json::from_value(config["rules"].clone()).unwrap();
+        let rules = Rules::compile(&groups).unwrap();
+        let mut manager = create_status_manager();
+        for (healthy, expected) in [(0, Status::FAILED), (1, Status::WARNING), (2, Status::OK)] {
+            for (index, server) in manager
+                .servers
+                .iter_mut()
+                .filter(|server| server.server_type == ServerType::Stratum1)
+                .enumerate()
+            {
+                server.status = if index < healthy {
+                    Status::OK
+                } else {
+                    Status::DEGRADED
+                };
+            }
+            assert_eq!(rules.evaluate(&manager).stratum1, expected);
+        }
+    }
+
+    #[test]
+    fn runtime_error_stops_the_group_before_a_healthy_fallback() {
+        let manager = create_status_manager();
+        let conditions = [
+            Condition {
+                when: "10 / (stratum1_total - 2) > 3".into(),
+                status: Status::WARNING,
+            },
+            Condition {
+                when: "true".into(),
+                status: Status::OK,
+            },
+        ];
+        assert_eq!(
+            evaluate(&manager, &conditions).unwrap().overall,
+            Status::FAILED
+        );
+    }
+
+    #[test]
     fn test_stratum1_conditions_can_use_detailed_variables() {
         let status_manager = create_status_manager();
         let conditions = vec![

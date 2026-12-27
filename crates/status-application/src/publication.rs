@@ -33,22 +33,31 @@ impl Operations {
     pub fn worker_running(&self, running: bool) {
         self.state
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .worker_running = running;
     }
     pub fn attempt(&self) {
-        let mut s = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut s = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.attempts += 1;
         s.last_attempt = Some(Timestamp::now().as_second());
     }
     pub fn success(&self, degraded: bool) {
-        let mut s = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut s = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.last_publication = Some(Timestamp::now().as_second());
         s.consecutive_failures = 0;
         s.storage_degraded = degraded;
     }
     pub fn failure(&self, storage_degraded: bool) {
-        let mut s = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut s = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.failures += 1;
         s.consecutive_failures += 1;
         s.storage_degraded |= storage_degraded;
@@ -58,11 +67,15 @@ impl Operations {
             && self
                 .state
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .worker_running
     }
     pub fn report(&self) -> serde_json::Value {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let generated_at = self.site.current().map(|b| b.generated_at());
         let age = generated_at.map(|t| Timestamp::now().as_second().saturating_sub(t).max(0));
         let last_publication = state.last_publication.or(generated_at);
@@ -73,7 +86,11 @@ impl Operations {
         serde_json::json!({"ready": self.ready(), "freshness_degraded": stale, "publication_age_seconds": age, "runtime": state, "settings": self.settings})
     }
     pub fn metrics(&self) -> String {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let age = self
             .site
             .current()

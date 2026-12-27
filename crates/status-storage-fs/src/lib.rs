@@ -1,4 +1,5 @@
 //! Filesystem adapter: exclusive ownership, legacy state formats and durable bundles.
+mod bundle;
 mod history;
 mod replication;
 use anyhow::{Context, Result};
@@ -253,6 +254,8 @@ fn persist(tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Generation {
+    #[serde(default)]
+    format: bundle::Format,
     directory: String,
     checksum: String,
 }
@@ -276,79 +279,91 @@ fn cleanup_generation(path: &Path, name: &str) -> Result<()> {
     {
         return Ok(());
     }
+    let mut file = None;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() || entry.file_name() != "bundle.json" {
+        if file.is_some()
+            || !entry.file_type()?.is_file()
+            || (entry.file_name() != "bundle.json" && entry.file_name() != "bundle.bin")
+        {
             return Ok(());
         }
+        file = Some(entry.path());
     }
-    match fs::remove_file(path.join("bundle.json")) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+    if let Some(file) = file {
+        fs::remove_file(file)?;
     }
     fs::remove_dir(path)?;
     Ok(())
 }
 
 impl FileStore {
-    fn manifest(&self) -> Result<Manifest> {
-        match fs::read(self.root.join("committed.json")) {
-            Ok(data) => Ok(serde_json::from_slice(&data)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Manifest::default()),
-            Err(e) => Err(e.into()),
-        }
-    }
-    fn read_generation(&self, generation: &Generation) -> Result<PublicBundle> {
-        anyhow::ensure!(
-            generation.directory.starts_with("generation-")
-                && !generation.directory.contains(['/', '\\', '.']),
-            "invalid generation name"
-        );
-        let bytes = fs::read(
-            self.root
-                .join("generations")
-                .join(&generation.directory)
-                .join("bundle.json"),
-        )?;
-        anyhow::ensure!(
-            digest(&bytes) == generation.checksum,
-            "generation checksum mismatch"
-        );
-        Ok(PublicBundle::decode(&bytes)?)
-    }
-    fn recover_inner(&self, compatibility: &str) -> Option<PublicBundle> {
-        // The backup manifest is itself a committed pointer, never a staging scan.
-        let mut manifests = vec![];
-        if let Ok(manifest) = self.manifest() {
-            manifests.push(manifest);
-        }
-        if let Ok(bytes) = fs::read(self.root.join("previous-committed.json")) {
-            if let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) {
-                manifests.push(manifest);
-            }
-        }
-        for manifest in manifests {
+    // Only committed pointers are candidates. Never promote a staging directory.
+    fn first_committed<T>(
+        &self,
+        mut accept: impl FnMut(&Generation, bytes::Bytes) -> Option<T>,
+    ) -> Result<Option<T>> {
+        for name in ["committed.json", "previous-committed.json"] {
+            let data = match fs::read(self.root.join(name)) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let Ok(manifest) = serde_json::from_slice::<Manifest>(&data) else {
+                log::warn!("invalid publication manifest {name}");
+                continue;
+            };
             for generation in [manifest.current, manifest.previous].into_iter().flatten() {
-                if let Ok(bundle) = self.read_generation(&generation) {
-                    if bundle.compatibility() == compatibility {
-                        return Some(bundle);
+                if !generation.directory.starts_with("generation-")
+                    || generation.directory.contains(['/', '\\', '.'])
+                {
+                    continue;
+                }
+                let path = self
+                    .root
+                    .join("generations")
+                    .join(&generation.directory)
+                    .join(generation.format.filename());
+                let bytes = match fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if digest(&bytes) == generation.checksum {
+                    if let Some(value) = accept(&generation, bytes.into()) {
+                        return Ok(Some(value));
                     }
                 }
             }
         }
-        None
+        Ok(None)
+    }
+
+    fn recover_inner(&self, compatibility: &str) -> Result<Option<PublicBundle>> {
+        self.first_committed(|generation, bytes| {
+            let bundle = bundle::decode(generation.format, bytes).ok()?;
+            (bundle.compatibility() == compatibility).then_some(bundle)
+        })
     }
     fn commit_inner(&self, bundle: &PublicBundle) -> Result<()> {
         let root = self.root.join("generations");
         reject_symlink(&root)?;
         create_directories(&root)?;
+        // Verify the previous file before allocating its replacement. The v2
+        // checksum covers both the validated writer index and every body.
+        let previous = self.first_committed(|generation, bytes| {
+            if matches!(generation.format, bundle::Format::Legacy) {
+                bundle::decode(generation.format, bytes).ok()?;
+            }
+            Some(generation.clone())
+        })?;
         let staging = tempfile::Builder::new()
             .prefix(".staging-")
             .rand_bytes(STAGING_SUFFIX_LENGTH)
             .tempdir_in(&root)?;
-        let bytes = serde_json::to_vec(bundle)?;
-        atomic_write(&staging.path().join("bundle.json"), &bytes)?;
+        let format = bundle::Format::Indexed;
+        let bytes = bundle::encode(bundle)?;
+        atomic_write(&staging.path().join(format.filename()), &bytes)?;
         let suffix = staging
             .path()
             .file_name()
@@ -357,23 +372,13 @@ impl FileStore {
             .replace('.', "");
         let directory = format!("generation-{}-{suffix}", Timestamp::now().as_microsecond());
         let generation = Generation {
+            format,
             directory,
             checksum: digest(&bytes),
         };
+        drop(bytes);
         fs::rename(staging.path(), root.join(&generation.directory))?;
         File::open(&root)?.sync_all()?;
-        let old = self
-            .manifest()
-            .or_else(|_| -> Result<Manifest> {
-                Ok(serde_json::from_slice(&fs::read(
-                    self.root.join("previous-committed.json"),
-                )?)?)
-            })
-            .unwrap_or_default();
-        let previous = [old.current, old.previous]
-            .into_iter()
-            .flatten()
-            .find(|g| self.read_generation(g).is_ok());
         let backup = Manifest {
             current: previous.clone(),
             previous: None,
@@ -457,9 +462,7 @@ impl Backend for FileStore {
             }
             let view = report.view;
             if view.has_rolled_samples_90d(request.now()) {
-                warnings.push(
-                    "Daily rollups contribute to 90-day uptime. Incident times and recovery metrics cover only retained raw observations.".to_owned(),
-                );
+                log::info!("Daily rollups contribute to 90-day uptime. Incident times and recovery metrics cover only retained raw observations.");
             }
             let counts = (view.raw_count, view.daily_count);
             Ok(Some(HistoryResult::new(view, counts, warnings)))
@@ -473,7 +476,7 @@ impl Backend for FileStore {
         boundary(self.commit_inner(bundle))
     }
     fn recover(&self, compatibility: &str) -> status_storage::Result<Option<PublicBundle>> {
-        Ok(self.recover_inner(compatibility))
+        boundary(self.recover_inner(compatibility))
     }
 }
 #[cfg(test)]
@@ -538,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn history_warnings_cover_rejected_rows_and_limited_incident_precision() {
+    fn history_warnings_cover_quarantine_but_exclude_routine_rotation() {
         let dir = tempfile::tempdir().unwrap();
         let history = HistoryOptions::new("history".into(), 0, 90, vec![]);
         let store = open(dir.path(), Some(history)).unwrap();
@@ -565,10 +568,8 @@ mod tests {
             .warnings()
             .iter()
             .any(|msg| msg.contains("quarantined 1")));
-        assert!(result
-            .warnings()
-            .iter()
-            .any(|msg| msg.contains("retained raw observations")));
+        assert_eq!(result.warnings().len(), 1);
+        assert!(result.view().has_rolled_samples_90d(now));
     }
 
     #[test]
@@ -618,7 +619,7 @@ mod recovery_tests {
             dir.path()
                 .join("generations")
                 .join(manifest.current.unwrap().directory)
-                .join("bundle.json"),
+                .join("bundle.bin"),
             b"incomplete",
         )
         .unwrap();
@@ -635,6 +636,65 @@ mod recovery_tests {
         );
         assert!(store.recover("other renderer").unwrap().is_none());
     }
+    #[test]
+    fn commit_after_losing_the_primary_preserves_the_valid_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = open(dir.path(), None)?;
+        store.commit(&bundle("first", "same"))?;
+        store.commit(&bundle("second", "same"))?;
+        let primary = dir.path().join("committed.json");
+        fs::remove_file(&primary)?;
+        store.commit(&bundle("third", "same"))?;
+        let manifest: Manifest = serde_json::from_slice(&fs::read(&primary)?)?;
+        let current = dir
+            .path()
+            .join("generations")
+            .join(manifest.current.unwrap().directory);
+        fs::remove_dir_all(current)?;
+        let recovered = store
+            .recover("same")?
+            .expect("backup retained after commit");
+        assert_eq!(recovered.get("index.html").unwrap().body(), b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_json_generations_remain_recoverable_after_upgrade() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = open(dir.path(), None)?;
+        let old = serde_json::to_vec(&bundle("old", "legacy"))?;
+        let path = dir.path().join("generations/generation-123-staging-Xy1234");
+        fs::create_dir_all(&path)?;
+        fs::write(path.join("bundle.json"), &old)?;
+        fs::write(
+            dir.path().join("committed.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "current": {"directory":"generation-123-staging-Xy1234", "checksum":digest(&old)},
+                "previous": null
+            }))?,
+        )?;
+        store.commit(&bundle("new", "new"))?;
+        assert_eq!(
+            store
+                .recover("legacy")?
+                .unwrap()
+                .get("index.html")
+                .unwrap()
+                .body(),
+            b"old"
+        );
+        assert_eq!(
+            store
+                .recover("new")?
+                .unwrap()
+                .get("index.html")
+                .unwrap()
+                .body(),
+            b"new"
+        );
+        Ok(())
+    }
+
     #[test]
     fn corrupted_manifest_uses_backup_pointer() {
         let dir = tempfile::tempdir().unwrap();
@@ -760,7 +820,7 @@ mod recovery_tests {
             .unwrap()
             .path();
         assert_eq!(
-            fs::metadata(generation.join("bundle.json"))
+            fs::metadata(generation.join("bundle.bin"))
                 .unwrap()
                 .permissions()
                 .mode()

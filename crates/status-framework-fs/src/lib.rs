@@ -119,7 +119,10 @@ impl Files {
 }
 impl Backend for Files {
     fn load(&self) -> Result<Option<Checkpoint>, StoreError> {
-        let _guard = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.recover()
             .map_err(StoreError::from)?
             .as_deref()
@@ -127,7 +130,10 @@ impl Backend for Files {
             .transpose()
     }
     fn save(&self, checkpoint: &Checkpoint) -> Result<(), StoreError> {
-        let _guard = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.persist(checkpoint).map_err(Into::into)
     }
 }

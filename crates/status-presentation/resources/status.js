@@ -73,11 +73,27 @@ function addTimeline(row, bars) {
   row.append(strip, details);
 }
 
+async function fetchHistory(holder) {
+  const summary = holder.dataset.historySummaryUrl;
+  if (summary) {
+    try {
+      const response = await fetch(summary);
+      if (response.ok) {
+        const data = await response.json();
+        if (data.v === 1 && data.servers) return data;
+      }
+    } catch {
+      // An older origin or an interrupted static export can lack the summary.
+    }
+  }
+  const response = await fetch(holder.dataset.historyUrl || window.STATUS_HISTORY_URL || 'history.json');
+  if (!response.ok) throw new Error();
+  return response.json();
+}
+
 async function renderHistory(holder) {
   try {
-    const response = await fetch(holder.dataset.historyUrl || window.STATUS_HISTORY_URL || 'history.json');
-    if (!response.ok) throw new Error();
-    const { servers } = await response.json();
+    const { servers } = await fetchHistory(holder);
     const rows = document.createDocumentFragment();
     for (const name of Object.keys(servers).sort()) {
       const { uptime, bars } = servers[name];

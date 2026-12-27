@@ -67,6 +67,7 @@ impl OutputPaths {
             paths.trends_html(),
             paths.trends_json(),
             "history.json",
+            "history-summary.json",
             "metrics",
         ];
         for (i, a) in names.iter().enumerate() {
@@ -117,6 +118,7 @@ pub struct Evaluation {
     run_start: Timestamp,
     evaluated_at: Timestamp,
     warnings: Vec<String>,
+    storage_degraded: bool,
 }
 impl Evaluation {
     pub fn config(&self) -> &config::ConfigManager {
@@ -157,6 +159,7 @@ pub fn evaluate(
 ) -> Result<Evaluation> {
     let cfg = config.config();
     let mut warnings = vec![];
+    let mut storage_degraded = false;
     let manager = if cfg.replication_grace_seconds > 0 {
         let with_grace = || -> Result<StatusManager> {
             let mut tracker = storage.load_replication(ReplicationRequest::new(
@@ -170,6 +173,7 @@ pub fn evaluate(
         match with_grace() {
             Ok(manager) => manager,
             Err(err) => {
+                storage_degraded = true;
                 warnings.push(format!(
                     "replication grace unavailable; using immediate checks: {err:#}"
                 ));
@@ -185,7 +189,8 @@ pub fn evaluate(
             .external
             .as_ref()
             .and_then(|s| s.stratum1_disk_usage.last().copied());
-        let sample = Snapshot::from_current_state(&health, &manager, run_start, now, point);
+        let mut sample = Snapshot::from_current_state(&health, &manager, run_start, now, point);
+        sample.freeze_serving(&config.expected_repositories());
         // Daily bars, uptime/incident statistics and disk trends use independent windows.
         let trend_days = match &cfg.external_metrics {
             Some(config::ExternalMetricsConfig::Grafana(g)) => {
@@ -200,11 +205,13 @@ pub fn evaluate(
         )) {
             Ok(history) => {
                 if let Some(h) = &history {
+                    storage_degraded |= !h.warnings().is_empty();
                     warnings.extend_from_slice(h.warnings());
                 }
                 history
             }
             Err(err) => {
+                storage_degraded = true;
                 warnings.push(format!("history unavailable: {err}"));
                 None
             }
@@ -228,6 +235,7 @@ pub fn evaluate(
         run_start,
         evaluated_at: now,
         warnings,
+        storage_degraded,
     })
 }
 #[derive(Clone)]
@@ -241,8 +249,13 @@ pub struct Generator {
 pub struct Generation {
     bundle: PublicBundle,
     warnings: Vec<String>,
+    storage_degraded: bool,
 }
 impl Generation {
+    /// Whether a persistence error or quarantined record affected this publication.
+    pub fn storage_degraded(&self) -> bool {
+        self.storage_degraded
+    }
     pub fn into_parts(self) -> (PublicBundle, Vec<String>) {
         (self.bundle, self.warnings)
     }
@@ -293,6 +306,7 @@ impl Generator {
             Ok(Generation {
                 bundle,
                 warnings: evaluation.warnings,
+                storage_degraded: evaluation.storage_degraded,
             })
         })
         .await

@@ -35,6 +35,12 @@ result does not establish whether GeoAPI itself failed: an earlier scrape step
 may have failed before the GeoAPI request. Revision health is evaluated
 separately.
 
+The v1 `repositories_status.snapshot_class` and `repositories[].snapshot_class`
+fields are deprecated. The application has no independent snapshot probe and
+returns a neutral question mark. Use `status` for repository revision health.
+A consumer that needs evidence of a successful snapshot must obtain a separate
+observation.
+
 During the replication grace period, a lagging Stratum 1 repository counts as
 `OK`. Its entry in `servers_enriched[].repositories[]` includes an optional
 `replication_grace` object:
@@ -144,6 +150,15 @@ Internal persisted history files are separate from this public summary.
 `history/snapshots.jsonl` stores raw samples, and `history/daily/*.json` stores
 compact daily rollups used as inputs for future runs.
 
+## `history-summary.json`
+
+This compact endpoint is available whenever `history.json` is published. It
+contains `v: 1` and a `servers` object keyed by hostname. Each entry has `bars`
+and `uptime` with just `pct_90d` and `observed_samples_90d` from the full
+document. The HTTP service keeps the same ETag while these values are unchanged.
+The stock page falls back to `history_url` if the summary is missing. Continue
+using `history.json` for incidents, revisions and generation timestamps.
+
 ## `trends.json`
 
 `trends.json` is the backing payload for the generated trends page. Its filename
@@ -178,3 +193,9 @@ Repeated measurements at the same source timestamp produce one point, with
 live observations winning ties. Older stored records without source timestamps
 use their original recording time. Empty or out-of-range results use retained
 observations when available.
+
+New daily rollups retain the last point and the highest reading with its
+source time (`peak_sampled_at`). Corrected values at the same source time
+replace earlier ones. The range filter applies to both retained points. Older
+rollups only timestamp the last reading, so their undated maxima cannot be
+attributed to a requested range. Retain raw history for full sample resolution.

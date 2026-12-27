@@ -178,8 +178,23 @@ configured `STATUS_SLACK_WEBHOOK` and `STATUS_MATTERMOST_WEBHOOK` environment
 variables and explicitly add `--deliver-alerts`. Keep their values in your secret
 manager or deployment environment, not a committed JSON file.
 
-Each invocation performs one update and one bounded delivery batch. A continuous
-host owns its input queue, scheduling, delivery workers and shutdown. It should
+An update with delivery enabled sends one bounded batch. If the 1,024-event
+queue fills, drain due events before retrying the rejected input. Reuse the
+same routes, rules, template and state directory. This command sends real
+notifications using the configured secrets.
+
+```sh
+cargo run -p status-feed -- --drain-only --deliver-alerts \
+  --alerts apps/status-feed/examples/alerts.json \
+  --rules apps/status-feed/examples/rules.json --state-directory feed-state
+```
+
+Draining skips input and public output. It respects existing leases, ordering
+and retry times and stops when no events are due or the initial backlog limit
+is reached. Deferred events need a later run. Dead letters remain queued for
+explicit review and retry. No messages are sent without `--deliver-alerts`.
+
+A continuous host owns its input queue, scheduling, delivery workers and shutdown. It should
 stop accepting inputs, finish state mutations and await bounded delivery attempts;
 unacknowledged leases recover after restart. It can serve the published bundles
 through `status-http`.

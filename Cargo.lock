@@ -349,6 +349,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bytestring"
@@ -618,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "cvmfs-status-page-rust"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "actix-web",
  "anyhow",
@@ -2260,7 +2263,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "status-alert-webhook"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -2272,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "status-alerting"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "futures",
  "serde",
@@ -2284,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "status-application"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "cvmfs_server_scraper",
@@ -2303,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "status-checkpoint"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -2315,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "status-domain"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "jiff",
@@ -2330,7 +2333,7 @@ dependencies = [
 
 [[package]]
 name = "status-evaluation"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "rhai",
  "status-model",
@@ -2339,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "status-feed"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -2360,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "status-framework"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "status-alerting",
  "status-checkpoint",
@@ -2373,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "status-framework-fs"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "fs2",
  "status-alerting",
@@ -2388,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "status-http"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "actix-web",
  "futures",
@@ -2401,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "status-model"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "serde",
  "thiserror",
@@ -2409,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "status-presentation"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "include_dir",
@@ -2428,8 +2431,9 @@ dependencies = [
 
 [[package]]
 name = "status-publication"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
+ "bytes",
  "jiff",
  "serde",
  "serde_json",
@@ -2440,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "status-sources"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
  "cvmfs_server_scraper",
@@ -2460,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "status-storage"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "jiff",
  "serde",
@@ -2475,9 +2479,10 @@ dependencies = [
 
 [[package]]
 name = "status-storage-fs"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "anyhow",
+ "bytes",
  "fs2",
  "jiff",
  "log",
@@ -2492,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "status-theme"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "jiff",
  "serde_json",

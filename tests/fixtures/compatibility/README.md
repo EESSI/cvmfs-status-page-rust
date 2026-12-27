@@ -19,7 +19,12 @@ numeric loopback URL. This local HTTP fixture receives no credentials. The
 copy at publication time. The test asserts the original pair and requires
 exactly one sample with the timestamp supplied by the mock, kept inside the
 52-week window. Both binaries must preserve all distinct repository revisions,
-including 10 and 12 at the same timestamp. All other values, source manifest
+including 10 and 12 at the same timestamp.
+
+The comparison checks the original unconditional Snapshot checkmarks, jsDelivr
+tag, history URL and unreachable Stratum 1 rule before applying their reviewed
+changes to the expected output. It verifies the new summary against the full
+history separately. All other values, source manifest
 times, health, markup, whitespace, escaping, URLs and public configuration
 continue to be compared.
 Unordered response arrays and metric lines use the existing comparison normalizer.

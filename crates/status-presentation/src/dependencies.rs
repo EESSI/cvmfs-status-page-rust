@@ -24,6 +24,15 @@ pub fn validate_export(
     let config = configuration.canonicalize()?;
     let separate = state != root;
     if separate {
+        // A symlink inside the web root could expose an external config too.
+        let config_parent = std::path::absolute(configuration)?
+            .parent()
+            .context("missing configuration parent")?
+            .canonicalize()?;
+        ensure!(
+            !key(&config).starts_with(key(&root)) && !key(&config_parent).starts_with(key(&root)),
+            "move the configuration file outside the public destination"
+        );
         ensure!(
             !key(&state).starts_with(key(&root)),
             "state directory must be outside the public destination"
@@ -64,7 +73,7 @@ pub fn validate_export(
             let store = state.join(&relative);
             if separate && history.enabled {
                 let old = root.join(relative);
-                for name in ["snapshots.jsonl", "daily"] {
+                for name in ["snapshots.jsonl", "daily", "legacy-repositories.json"] {
                     ensure!(
                         !old.join(name).try_exists()? || store.join(name).try_exists()?,
                         "move history from {} to {} or configure its absolute path",
@@ -76,9 +85,13 @@ pub fn validate_export(
             check_path(&store, true)?;
             store
         };
+        ensure!(
+            !(separate && history.enabled && key(&store).starts_with(key(&root))),
+            "move history outside the public destination or use a path relative to private state"
+        );
         if store == state {
             // Legacy history.directory = "." shares the state's writer lock.
-            for name in ["snapshots.jsonl", "daily"] {
+            for name in ["snapshots.jsonl", "daily", "legacy-repositories.json"] {
                 let path = store.join(name);
                 distinct(&config, &path)?;
                 reserved.push(path);
@@ -101,6 +114,7 @@ pub fn validate_export(
             paths.trends_html(),
             paths.trends_json(),
             "history.json",
+            "history-summary.json",
             "metrics",
         ]
         .map(|p| root.join(p)),

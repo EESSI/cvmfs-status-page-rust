@@ -131,7 +131,19 @@ pub struct RepoStatus {
     pub name: String,
     pub status: Status,
     pub revision_class: String,
+    /// Deprecated v1 display field. No independent snapshot probe is performed.
     pub snapshot_class: String,
+}
+
+impl RepoStatus {
+    pub(crate) fn new(name: String, status: Status) -> Self {
+        Self {
+            name,
+            status,
+            revision_class: status.class().to_owned(),
+            snapshot_class: "muted fas fa-question-circle".to_owned(),
+        }
+    }
 }
 
 #[cfg(test)]

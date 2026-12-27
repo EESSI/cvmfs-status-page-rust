@@ -33,6 +33,7 @@ pub struct CompactionReport {
 
 #[derive(Default)]
 struct Rotation {
+    save_legacy_selection: bool,
     days: BTreeMap<Date, PendingDay>,
     retained: BTreeSet<Date>,
     replacement: Option<BufWriter<NamedTempFile>>,
@@ -121,6 +122,22 @@ impl HistoryStore {
         Ok(report)
     }
 
+    // Legacy rows did not record availability. Pin their original interpretation
+    // before publishing any daily file, including on an interrupted rotation.
+    fn legacy_repositories(&self, rotation: &mut Rotation) -> Result<Vec<String>> {
+        let path = self.cfg.directory.join("legacy-repositories.json");
+        crate::check_private_file(&path)?;
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("reading {}", path.display())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                rotation.save_legacy_selection = true;
+                Ok(self.cfg.expected_repositories.clone())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn scan(
         &self,
         report: &mut CompactionReport,
@@ -134,6 +151,7 @@ impl HistoryStore {
         let mut line = Vec::new();
         let mut prefix = 0;
         let mut line_number = 0;
+        let mut legacy = None;
         while reader.read_until(b'\n', &mut line)? != 0 {
             line_number += 1;
             let location = || format!("{} line {}", self.log.display(), line_number);
@@ -150,6 +168,16 @@ impl HistoryStore {
                     None
                 }
             };
+            if legacy.is_none()
+                && record.as_ref().is_some_and(|(_, snap)| {
+                    snap.servers
+                        .values()
+                        .any(|server| server.serving_at_collection.is_none())
+                })
+            {
+                legacy = Some(self.legacy_repositories(&mut rotation)?);
+            }
+            let expected = legacy.as_deref().unwrap_or_default();
             if let Some((day, snap)) = record.as_ref().filter(|(day, _)| *day >= raw_cutoff) {
                 if let Some(tmp) = &mut rotation.replacement {
                     tmp.write_all(&line)?;
@@ -157,9 +185,7 @@ impl HistoryStore {
                     prefix += line.len() as u64;
                 }
                 rotation.retained.insert(*day);
-                report
-                    .view
-                    .record_raw(snap, &self.cfg.expected_repositories, now, cutoff);
+                report.view.record_raw(snap, expected, now, cutoff);
             } else {
                 if rotation.replacement.is_none() {
                     // Usually the oldest observation is first. Copy earlier
@@ -173,11 +199,7 @@ impl HistoryStore {
                 }
                 if let Some((day, snap)) = record {
                     report.raw_rolled_up += 1;
-                    rotation
-                        .days
-                        .entry(day)
-                        .or_default()
-                        .push(snap, &self.cfg.expected_repositories);
+                    rotation.days.entry(day).or_default().push(snap, expected);
                 } else {
                     let file = if let Some(file) = &mut rotation.rejected {
                         file
@@ -248,7 +270,7 @@ impl HistoryStore {
             };
             if let Some(raw) = pending {
                 ensure!(
-                    rollup.matches(&raw.finish(day))?,
+                    raw.matches_stored(&rollup)?,
                     "{} conflicts with raw history",
                     path.display()
                 );
@@ -263,6 +285,14 @@ impl HistoryStore {
             } else {
                 view.record_daily(rollup, now, cutoff);
             }
+        }
+        // Let a failed migration retry with the original configuration. Only
+        // pin the selection after all existing rollups have been reconciled.
+        if rotation.save_legacy_selection {
+            atomic_write(
+                &self.cfg.directory.join("legacy-repositories.json"),
+                &serde_json::to_vec(&self.cfg.expected_repositories)?,
+            )?;
         }
         for (day, raw) in std::mem::take(&mut rotation.days) {
             if day >= daily_cutoff {
@@ -314,6 +344,7 @@ mod tests {
 
     fn server(status: Status, repos: &[&str]) -> SnapshotServer {
         SnapshotServer {
+            serving_at_collection: None,
             failed_repositories: Vec::new(),
             server_type: "stratum1".to_string(),
             s: status,
@@ -702,6 +733,118 @@ mod tests {
     }
 
     #[test]
+    fn observations_keep_their_original_selection_in_both_directions() -> Result<()> {
+        let root = tempdir()?;
+        let mut history = store(root.path(), 90)?;
+        for (offset, expected) in [
+            (-3 * DAY, vec!["repo".into()]),
+            (-3 * DAY + 1, vec!["added".into()]),
+        ] {
+            let mut snap = sample(offset);
+            snap.freeze_serving(&expected);
+            history.append(&snap)?;
+        }
+        let view = history.compact_and_rotate(clock(), 7)?.view;
+        assert_eq!(
+            view.servers["s1"]
+                .raw
+                .iter()
+                .map(|&(_, status)| status)
+                .collect::<Vec<_>>(),
+            [Status::OK, Status::FAILED]
+        );
+        assert!(!root.path().join("legacy-repositories.json").exists());
+        history.cfg.retention_days_raw = 1;
+        history.cfg.expected_repositories.clear();
+        let view = history.compact_and_rotate(clock(), 7)?.view;
+        let day = sample(-3 * DAY).date()?;
+        assert_eq!(view.servers["s1"].daily[&day].ok_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn corrected_disk_values_and_undated_legacy_peaks_are_not_charted_as_new_samples() -> Result<()>
+    {
+        let mut first = sample(-3 * DAY);
+        first.ext = Some(SnapshotExt {
+            s1_disk_bytes: 999,
+            sampled_at: Some(first.t),
+        });
+        let mut corrected = sample(-3 * DAY + 1);
+        corrected.ext = Some(SnapshotExt {
+            s1_disk_bytes: 12,
+            sampled_at: Some(first.t),
+        });
+        let mut latest = sample(-3 * DAY + 2);
+        latest.ext = Some(SnapshotExt {
+            s1_disk_bytes: 10,
+            sampled_at: Some(latest.t),
+        });
+        let day = first.date()?;
+        let mut pending = PendingDay::default();
+        for snap in [&first, &corrected, &latest] {
+            pending.push(snap.clone(), &[]);
+        }
+        let rollup = roll_up(day, &[first, corrected, latest.clone()], &[]);
+        let mut legacy = rollup.clone();
+        let ext = legacy.ext.as_mut().unwrap();
+        assert_eq!(ext.s1_disk_bytes_max, 12);
+        ext.peak_sampled_at = None;
+        assert!(legacy.matches(&rollup)?);
+        legacy.ext.as_mut().unwrap().s1_disk_bytes_max = 999;
+        assert!(pending.matches_stored(&legacy)?);
+        let mut view = HistoryView::default();
+        view.record_daily(legacy, clock().as_second(), 0);
+        assert_eq!(
+            view.disk_points()
+                .map(|p| (p.t, p.bytes))
+                .collect::<Vec<_>>(),
+            [(latest.t, 10)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_migration_can_retry_with_the_original_selection() -> Result<()> {
+        let root = tempdir()?;
+        let mut history = store(root.path(), 1)?;
+        let old = sample(-3 * DAY);
+        let day = old.date()?;
+        seed(&history, std::slice::from_ref(&old))?;
+        atomic_write(
+            &history.daily_path(day),
+            &serde_json::to_vec(&roll_up(day, &[old], &[]))?,
+        )?;
+        history.cfg.expected_repositories.push("new".into());
+        assert!(history.compact_and_rotate(clock(), 7).is_err());
+        assert!(!root.path().join("legacy-repositories.json").exists());
+        history.cfg.expected_repositories.pop();
+        assert_eq!(history.compact_and_rotate(clock(), 7)?.view.daily_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_serving_survives_selection_changes_and_interrupted_rotation() -> Result<()> {
+        let root = tempdir()?;
+        let mut history = store(root.path(), 90)?;
+        let old = sample(-3 * DAY);
+        let day = old.date()?;
+        seed(&history, std::slice::from_ref(&old))?;
+        let before = history.compact_and_rotate(clock(), 7)?.view;
+        assert_eq!(before.servers["s1"].raw, [(old.t, Status::OK)]);
+        let daily = roll_up(day, &[old], &history.cfg.expected_repositories);
+        history.cfg.expected_repositories.push("new".into());
+        let after = history.compact_and_rotate(clock(), 7)?.view;
+        assert_eq!(after.servers["s1"].raw, before.servers["s1"].raw);
+        atomic_write(&history.daily_path(day), &serde_json::to_vec(&daily)?)?;
+        history.cfg.retention_days_raw = 1;
+        let rolled = history.compact_and_rotate(clock(), 7)?.view;
+        assert_eq!(rolled.servers["s1"].daily[&day].ok_count, 1);
+        assert_eq!(rolled.raw_count, 0);
+        Ok(())
+    }
+
+    #[test]
     fn raw_and_daily_agree_on_serving_and_disk_sample_times() -> Result<()> {
         let root = tempdir()?;
         let mut store = store(root.path(), 90)?;
@@ -751,6 +894,9 @@ mod tests {
         assert!(compacted
             .disk_points()
             .any(|p| p.t == legacy.t && p.bytes == 222));
+        assert!(compacted
+            .disk_points()
+            .any(|p| p.t == original - 60 && p.bytes == 600));
         let file = store.daily.join("2026-06-13.json");
         let rollup: DailyRollup = serde_json::from_slice(&fs::read(file)?)?;
         assert_eq!(rollup.ext.unwrap().s1_disk_bytes_max, 600);

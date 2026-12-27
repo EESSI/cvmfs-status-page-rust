@@ -58,10 +58,6 @@
                     "when": "stratum1_servers == 1"
                 },
                 {
-                    "status": "DEGRADED",
-                    "when": "stratum1_servers > 1 && stratum1_servers < 2"
-                },
-                {
                     "status": "OK",
                     "when": "stratum1_servers >= 2"
                 }

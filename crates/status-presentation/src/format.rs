@@ -229,13 +229,10 @@ fn create_stratum_status(
 }
 
 fn create_repo_status(status_manager: &StatusManager) -> RepoStatus {
-    let status = status_manager.repository_status();
-    RepoStatus {
-        name: "Repositories".to_string(),
-        status,
-        revision_class: status.class().to_string(),
-        snapshot_class: Status::OK.class().to_string(),
-    }
+    RepoStatus::new(
+        "Repositories".to_owned(),
+        status_manager.repository_status(),
+    )
 }
 
 #[cfg(test)]
@@ -333,9 +330,19 @@ mod tests {
             stratum1_disk_usage: vec![stale, latest, first, future],
         };
         let mut history = HistoryView {
+            // The out-of-range peak must be excluded and a live correction at
+            // the same source time takes precedence over the saved daily peak.
+            daily_disk: BTreeMap::from([
+                (jiff::civil::date(1970, 1, 9), vec![stale]),
+                (
+                    jiff::civil::date(1970, 1, 10),
+                    vec![DiskUsagePoint {
+                        bytes: 800,
+                        ..first
+                    }],
+                ),
+            ]),
             disk_points: vec![
-                stale,
-                first,
                 DiskUsagePoint {
                     bytes: 123,
                     ..latest
@@ -354,7 +361,7 @@ mod tests {
         assert_eq!(live.fetched_at, Some(now.as_second()));
         assert!(!live.fallback_from_history);
 
-        history.disk_points.extend([latest, latest]);
+        history.disk_points.extend([first, latest, latest]);
         snapshot.stratum1_disk_usage.clear();
         for fetch in [Some(&snapshot), None] {
             let fallback = build_external_metrics(&cfg, Some(&history), fetch, now).unwrap();
