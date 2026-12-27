@@ -19,23 +19,30 @@ These APIs remain unpublished; the CVMFS service keeps its existing behavior.
 
 ## Current release
 
-[v0.0.3](https://github.com/EESSI/cvmfs-status-page-rust/releases/tag/v0.0.3)
-was released on **2026-11-05** with the standalone HTTP service, durable
-publication and recovery, bounded CVMFS collection, and in-place self-updates.
-Static musl archives for x86_64 and aarch64 contain both binaries and include
-SHA-256 checksums. The service is also available as a minimal container image
-for both architectures. Updated dependencies include `cvmfs_server_scraper`
-0.1.1 and rustls 0.23.46 with four security fixes. See the [changelog](CHANGELOG.md).
+[v0.0.4](https://github.com/EESSI/cvmfs-status-page-rust/releases/tag/v0.0.4)
+was released on **2026-12-27**. It uses scraper 0.2.1, records availability at
+collection time, preserves disk peaks through rotation and handles rule errors
+conservatively. The browser requests a compact history summary and loads charts
+locally. Static musl archives for x86_64 and aarch64 contain both binaries with
+separate archive checksums. The service image supports both architectures.
+
+**Before upgrading from v0.0.3**, back up state. Keep the existing repository
+selection for the first run to [preserve historical uptime](docs/compatibility.md#upgrading-history-and-templates).
+Run the static generator with your normal options and `--check-config` first.
+The [metadata filter](docs/json-outputs.md#optional-metadata-filter) and
+[separate static state directory](docs/compatibility.md#separating-static-state)
+are opt-in. HTTP remains the default for CVMFS hostnames. See the
+[changelog](CHANGELOG.md) for the complete release notes.
 
 **Upgrading from v0.0.2:** use the installer or a manual installation to obtain
-v0.0.3; v0.0.2 does not have `self-update`. Stop existing writers, back up the
+v0.0.4. Version 0.0.2 does not have `self-update`. Stop existing writers, back up the
 complete destination and history, and review the [cron upgrade requirements](#upgrading-existing-cron-installations)
 for path/configuration restrictions, collection deadlines, private state files,
 and nullable publication timestamps. Adopting the HTTP service is optional.
 
 **Upgrading from v0.0.1:** archive and checksum names now use
 `unknown-linux-musl` instead of `unknown-linux-gnu`. Update direct download URLs
-or use the v0.0.3 installer shown below. An installer pinned to v0.0.1 cannot
+or use the v0.0.4 installer shown below. An installer pinned to v0.0.1 cannot
 select the new asset names. The updated installer still supports installing
 v0.0.1's original GNU assets. HTTPS continues to use the system CA certificates.
 
@@ -51,19 +58,19 @@ overwriting local customizations.
 
 | Deployment | How it runs | Output and state | Availability |
 | --- | --- | --- | --- |
-| Static generator with cron or a timer | Run `cvmfs-status-page-rust` once per scheduled update; an existing web server serves the files. | `--destination` holds public files, templates and persistent state. | Available in v0.0.3; existing CLI options remain supported. |
-| Standalone HTTP service | Run `cvmfs-status-server` continuously under a process supervisor, behind a reverse proxy. | Serves generated artifacts directly; `--state-directory` holds private state. | Included in v0.0.3 release archives. |
-| HTTP service in Docker/Compose | Run the same service in a minimal musl-based `scratch` image using `compose.yaml`. | A persistent volume holds private state; configuration and overrides are mounted read-only. | Published to GHCR for amd64/arm64 as `v0.0.3`, or build locally. |
+| Static generator with cron or a timer | Run `cvmfs-status-page-rust` once per scheduled update; an existing web server serves the files. | `--destination` holds public files, templates and persistent state. | Available in v0.0.4; existing CLI options remain supported. |
+| Standalone HTTP service | Run `cvmfs-status-server` continuously under a process supervisor, behind a reverse proxy. | Serves generated artifacts directly; `--state-directory` holds private state. | Included in v0.0.4 release archives. |
+| HTTP service in Docker/Compose | Run the same service in a minimal musl-based `scratch` image using `compose.yaml`. | A persistent volume holds private state; configuration and overrides are mounted read-only. | Published to GHCR for amd64/arm64 as `v0.0.4`, or build locally. |
 
 The service is optional. Existing cron deployments can continue generating static
-files. The v0.0.3 installer commands below install the generator. To install the
+files. The v0.0.4 installer commands below install the generator. To install the
 standalone service, extract `cvmfs-status-server` from the same release archive.
 `cargo build --release --locked` builds both CVMFS binaries from this checkout.
 See the [service guide](docs/service.md) for standalone startup, listener settings,
 Docker/Compose, template overrides, operations, and cutover/rollback instructions.
 
-The v0.0.3 release also publishes
-`ghcr.io/eessi/cvmfs-status-page-rust:v0.0.3`, with the same static server binary
+The v0.0.4 release also publishes
+`ghcr.io/eessi/cvmfs-status-page-rust:v0.0.4`, with the same static server binary
 as the matching release archive. The image contains the server and HTTPS CA
 certificates, runs as UID/GID `10001:10001`, and has no shell or package manager.
 See [container deployment](docs/service.md#containers) for local builds and how
@@ -74,8 +81,8 @@ release predates these images.
 
 ### Upgrading existing cron installations
 
-The changes below apply when upgrading from v0.0.2 to v0.0.3, even if you
-continue using `cvmfs-status-page-rust` under cron.
+The changes introduced in v0.0.3 also apply to upgrades from v0.0.2 directly
+to v0.0.4, including installations that keep running the generator under cron.
 Existing CLI option names and the public HTML, JSON and Prometheus formats are
 retained. Frozen v0.0.2 output comparisons cover seven scenarios, with generated
 timestamps and unordered collections normalized. This establishes compatibility
@@ -90,7 +97,7 @@ for those scenarios, not identical behavior for every existing deployment.
 - Output names must be canonical relative paths: use `index.html`, not
   `./index.html`. Reserved/conflicting paths and symlinked entries in the
   destination's template tree are rejected. Configuration limits are stricter.
-- The destination also stores `generations/`, `committed.json`,
+- The state directory (by default the destination) also stores `generations/`, `committed.json`,
   `previous-committed.json` and `.writer.lock`. Generation commits must succeed
   before public files are exported, including with history and grace disabled.
 
@@ -137,16 +144,16 @@ Install or update a specific release with:
 
 ```sh
 repo=EESSI/cvmfs-status-page-rust
-curl -fsSL "https://raw.githubusercontent.com/$repo/v0.0.3/scripts/install.sh" \
-  | sh -s -- --tag v0.0.3 --install-dir /path/to/bin
+curl -fsSL "https://raw.githubusercontent.com/$repo/v0.0.4/scripts/install.sh" \
+  | sh -s -- --tag v0.0.4 --install-dir /path/to/bin
 ```
 
 You can also install by version:
 
 ```sh
 repo=EESSI/cvmfs-status-page-rust
-curl -fsSL "https://raw.githubusercontent.com/$repo/v0.0.3/scripts/install.sh" \
-  | sh -s -- --version 0.0.3 --install-dir /path/to/bin
+curl -fsSL "https://raw.githubusercontent.com/$repo/v0.0.4/scripts/install.sh" \
+  | sh -s -- --version 0.0.4 --install-dir /path/to/bin
 ```
 
 The install directory is required and must be writable by the current user. The
@@ -169,8 +176,8 @@ major upgrades, and leaves the executable alone if that version is not newer:
 
 ```sh
 cvmfs-status-page-rust self-update
-cvmfs-status-page-rust self-update --tag v0.0.3
-cvmfs-status-page-rust self-update --tag 0.0.3 --yes
+cvmfs-status-page-rust self-update --tag v0.0.4
+cvmfs-status-page-rust self-update --tag 0.0.4 --yes
 ```
 
 `--tag` accepts a published semantic-version release with or without the leading
@@ -195,7 +202,7 @@ The service provides the same command:
 
 ```sh
 cvmfs-status-server self-update
-cvmfs-status-server self-update --tag v0.0.3 --yes
+cvmfs-status-server self-update --tag v0.0.4 --yes
 ```
 
 Each command replaces only the executable invoked. Restart a running service to
@@ -212,7 +219,7 @@ an older release removes self-update support again.
 Download the release asset for your architecture from GitHub Releases:
 
 ```sh
-version=0.0.3
+version=0.0.4
 target=x86_64-unknown-linux-musl
 package="cvmfs-status-page-rust-${version}-${target}"
 
@@ -266,7 +273,7 @@ which repositories to scrape from each server. If set to `true`, only the
 repositories explicitly listed as `repositories` in the configuration will be
 scraped (and `ignored_repositories` will have no meaning). If set to `false`,
 the scraper will also consider repositories detected from the server itself (if
-applicable), filtered by `ignored_repositores`. The default is `false`.
+applicable), filtered by `ignored_repositories`. The default is `false`.
 
 ## Usage
 
@@ -283,7 +290,13 @@ Run the binary with the desired options:
 --destination, -d: Destination directory for the generated status page.
   Default is the current directory.
 --configuration, -c: Path to the configuration file. Default is config.json.
---show-config, -s: Show the configuration and exit.
+--show-config, -s: Show the full configuration locally and exit.
+--check-config: Validate configuration, rules and output paths without writing
+  files or making network requests.
+--state-directory: Keep editable templates, history and durable state here.
+  Defaults to the destination directory.
+--redact-metadata: Omit Grafana settings, the history directory and server
+  contact details from status JSON and the status template.
 --force-resource-creation, -f: Force overwrite of existing files.
 --output-file, -o: Filename for the generated status page. Default is index.html.
 --json-output-file, -j: Filename for the generated JSON status.
@@ -301,6 +314,15 @@ Run the binary with the desired options:
 ./cvmfs-status-page-rust -d ./output -c ./config.json -o status.html -j status.json
 ```
 
+For a new static site built from this checkout, use a private state directory
+and serve only the public destination. Run the same command without
+`--check-config` to generate the site.
+
+```sh
+./target/release/cvmfs-status-page-rust --configuration ./config.json \
+  --destination ./public --state-directory ./private --redact-metadata --check-config
+```
+
 ## Logging
 
 Set the RUST_LOG environment variable to your desired log level for logging. For
@@ -312,17 +334,23 @@ RUST_LOG=info ./cvmfs-status-page-rust -c config.json
 
 ## Resources
 
-Resources such as images, fonts, CSS, JS, and templates will be populated into
-the destination directory from the binary if missing. These resources can be
+The generator installs missing images, fonts, CSS and scripts in the destination.
+Editable templates live in the state directory under `templates/`. These resources can be
 edited locally as their existence will prevent recreation. To reinstall the
 shipped versions, use `--force-resource-creation`. This overwrites customizations.
-Use regular files in the destination's template tree; symlinked entries are
+Use regular files in the template tree; symlinked entries are
 rejected. See [template compatibility](docs/compatibility.md#output-paths-and-custom-templates).
+
+The stock trends page loads the bundled Chart.js only when it has samples to
+plot. Existing sites keep their editable files. Remove the jsDelivr script tag
+from older copies of `templates/trends.html` and keep the local `trends.js`.
+Follow the [template upgrade guide](docs/compatibility.md#upgrading-history-and-templates)
+for the history panel and Snapshot column.
 
 ## History and Trends
 
-History is enabled by default and stored under `history/` inside the destination
-directory. Add `"history": { "enabled": false }` to opt out. When enabled, the
+History is enabled by default and stored under `history/` inside the state
+directory, which defaults to the destination for static exports. Add `"history": { "enabled": false }` to opt out. When enabled, the
 generator writes `history/snapshots.jsonl`, compact daily rollups,
 `history.json`, derived uptime/incident fields in `status.json`, and history
 bars on the status page. Raw samples are retained for 90 days by default.
@@ -335,8 +363,9 @@ Generated public outputs include:
 - `trends.html`: the trends page, configurable with `--trends-output-file`.
 - `trends.json`: the trends page backing data, configurable with
   `--trends-json-output-file`.
-- `history.json`: the derived history summary used by the status page when
-  history is enabled.
+- `history.json` provides full v1 history including incidents and revisions.
+- `history-summary.json` supplies the built-in page with daily bars and 90-day
+  uptime. Both history files require successful history processing.
 - `metrics`: Prometheus-style metrics when `--prometheus-metrics` is enabled.
 
 See [JSON outputs](docs/json-outputs.md) for the generated JSON file formats.
@@ -358,7 +387,7 @@ Example `external_metrics` block (added at the top level of `config.json`):
 "external_metrics": {
   "kind": "grafana",
   "url": "https://grafana.example.org",
-  "datasource_uid": "<prometheus-datasource-uid>",
+  "datasource_uid": "prometheus-datasource-uid",
   "token_env": "GRAFANA_TOKEN",
   "timeout_seconds": 10,
   "stratum1_disk_usage": {
@@ -382,14 +411,17 @@ export GRAFANA_TOKEN='glsa_...'
 Field reference:
 
 - `kind`: must be `"grafana"` (currently the only supported source).
-- `url`: Grafana base URL. Requests are sent to
+- `url`: HTTPS Grafana base URL with an optional reverse proxy path. Requests
+  use a 4 MiB response limit and do not follow redirects. Plain HTTP only works
+  for numeric loopback addresses, where the client bypasses proxies and never
+  reads or sends the token. HTTPS requests go to
   `{url}/api/datasources/proxy/uid/{datasource_uid}/api/v1/query_range` with
   `Authorization: Bearer $token`.
-- `datasource_uid`: UID of the Prometheus/Mimir datasource inside Grafana
-  (Connections → Data sources → your datasource; the UID is in the URL).
+- `datasource_uid`: Grafana datasource UID from the datasource URL. Use 1–40
+  ASCII letters, digits, hyphens or underscores.
 - `token_env`: name of the environment variable that holds the Grafana API
-  token. The variable name is your choice as long as the exported variable
-  matches.
+  token. Use a portable variable name with ASCII letters, digits or underscores.
+  The first character must be a letter or underscore.
 - `timeout_seconds`: per-request timeout. Defaults to `10`.
 - `stratum1_disk_usage.query`: PromQL query returning bytes. The literal
   substring `{instance_regex}` is replaced with `instance_regex` before the
@@ -420,8 +452,17 @@ For servers that are set to or detected as CVMFS, the scraper will scrape the
 union of the detected and configured repositories, applying exclusions, unless
 `limit_scraping_to_repositories` selects only the configured list.
 
-Collection uses crates.io `cvmfs_server_scraper` 0.1.0. Legacy `hostname` entries
-still use HTTP; `endpoint` accepts a final HTTP(S) origin with an optional port.
+Collection uses crates.io `cvmfs_server_scraper` 0.2.1. The standard
+`hostname` form uses HTTP. Explicit `endpoint` values support both HTTP and HTTPS
+origins with an optional port. CVMFS commonly runs over HTTP. The monitor checks
+manifest structure without verifying repository signatures, so someone able to
+alter HTTP traffic could change the displayed status and saved history. Use the
+status page as an operational indicator. Keep client signature checks enabled.
+
+For a site where every server supports HTTPS, set each `endpoint` to its final
+`https://` origin and optionally set the top-level `require_cvmfs_https` to
+`true`. The default is `false`. The offline `--check-config` command reports
+the number of plain HTTP servers. This setting applies only to CVMFS collection.
 Redirects are disabled. Partial repository failures remain visible alongside
 successful observations, and missing publication times remain unknown. Review
 the [validation, transport and output changes](docs/compatibility.md#configuration-and-upstream-validation)
@@ -465,8 +506,8 @@ Missing scrape results do not renew deadlines, and newly added S1s share the
 known revision deadlines.
 
 Revision observations are atomically saved to `replication-state.json` in the
-destination directory, independently of history collection. Preserve the file
-between runs: deleting it or changing destinations starts fresh observations.
+state directory, independently of history collection. Preserve this file when
+changing locations so existing deadlines carry over.
 Run only one generator at a time per destination. If the state cannot be read or
 saved, the generator logs a warning and uses immediate revision checks for that
 run. Invalid state is preserved for inspection. Setting grace to `0` skips access
@@ -495,16 +536,22 @@ There are four supported status conditions that are evaluated:
 - `stratum1_servers`: The status for stratum1 servers.
 - `sync_servers`: The status for sync servers.
 
-Each of these status conditions can have any number of rules associated with
-them, each with a `status` key that can be set to `OK`, `DEGRADED`, `WARNING`,
-or `FAILED`. The rules are evaluated in order, and the first matching rule will
-set the status for the condition in question.
+Each group must occur once and contain at least one condition. Conditions pair a
+`status` with a boolean [Rhai](https://rhai.rs) expression in `when`. The first
+matching condition wins. A group with no match reports `FAILED`. A runtime
+evaluation error logs the condition and immediately marks that group `FAILED`.
 
-Rules for conditions are evaluated using [Rhai](https://rhai.rs), and are
-evaluated in order. The first matching rule will set the given status for the
-case in question. All condition groups use the same variable scope, so these
-variables are valid in rules for `eessi_status`, `stratum0_servers`,
-`stratum1_servers`, and `sync_servers`:
+The supplied Stratum 1 policy reports `FAILED` at zero healthy replicas,
+`WARNING` at one and `OK` at two or more. To flag partial loss above the
+minimum, add a `DEGRADED` condition with
+`stratum1_ok >= 2 && stratum1_ok < stratum1_total` before the final `OK` rule.
+
+Both binaries compile the rules once at startup and check every condition
+against an empty set of observations. Unknown names, non-boolean results and
+errors such as division by zero fail startup. Guard ratios with a count check,
+for example `stratum1_total > 0 && stratum1_ok * 2 >= stratum1_total`. Evaluation
+has an operation budget and disables dynamic `eval`. All groups share the
+variables below.
 
 ### Repository related
 

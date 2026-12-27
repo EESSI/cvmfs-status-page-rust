@@ -130,7 +130,7 @@ python3 tests/test_service.py
 python3 tests/test_build_context.py
 python3 tests/test_live_scrape_compare.py
 python3 tests/test_install.py
-npx --yes markdownlint-cli2 '**/*.md' '#target'
+npx --yes markdownlint-cli2@0.25.0 '**/*.md' '#target'
 docker build --target production -t cvmfs-status-server:test .
 python3 tests/test_container.py cvmfs-status-server:test
 docker build --target musl-check -t cvmfs-status-musl-check .
@@ -152,8 +152,10 @@ GET/HEAD, ETags, private-path exclusion, failed publication and forced terminati
 with recovery, partial/all-failed/empty collections, repository and optional-probe
 deadlines, invalid/absent timestamps, and full unsigned manifest values across
 service restarts. Partial discovery must produce outage history even without an
-expected repository list. Scraper 0.1 fixtures use correctly sized manifest hashes;
-the frozen expected outputs have not been regenerated. Rust tests cover cold startup, concurrent snapshots, worker
+expected repository list. Scraper 0.2 fixtures use correctly sized manifest hashes.
+The suite checks opt-in redaction, ordered rule precedence, path collisions,
+migration guards and writer contention across separate roots. The frozen
+expected files remain unchanged. Rust tests cover cold startup, concurrent snapshots, worker
 supervision and skipped slots, plus shared storage contracts and file-specific
 migration, locking, permissions, corruption and interruption recovery.
 
@@ -180,3 +182,16 @@ Webhook tests exercise Slack and Mattermost payloads against loopback fixtures;
 they never contact configured external destinations. `status-feed` integration
 tests run outside the checkout. Build-context tests also reject dependencies from
 generic crates to CVMFS collection and from storage contracts to orchestration.
+
+## Offline history benchmark
+
+Run `cargo build --release --locked` and `python3 -B scripts/benchmark-history.py`
+from the repository root on macOS or Linux. The benchmark seeds four synthetic
+hosts and three repositories in a temporary store for each sample count. It
+disables network collection and includes startup, history processing, rendering,
+durable commit and static export. Each JSON line reports six measurements.
+The medians exclude the first run, which installs resources and creates the
+first generation. Compare wall time, CPU, peak RSS and the byte counts for the
+private generation, full history and history requested by the built-in page.
+Filesystem flush latency can vary considerably. These timings exclude network
+traffic and HTTP request handling.

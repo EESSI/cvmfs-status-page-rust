@@ -1,8 +1,8 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use status_application::{config, evaluate, Observations};
+use status_domain::models::StatusManager;
 use status_domain::observations::{ScrapedServer, ServerType};
-use status_domain::{models::StatusManager, Health};
 use status_presentation::{
     models::{self, ServerPresentation, Status, StatusPageData, StatusPresentation},
     templating,
@@ -20,7 +20,7 @@ fn status_manager_with_replication(
     config.replication_grace_seconds = grace;
     let config = config::ConfigManager::try_from_config(config).unwrap();
     let store = crate::storage(destination, &config).unwrap();
-    let now = DateTime::from_timestamp(now, 0).unwrap();
+    let now = Timestamp::from_second(now).unwrap();
     evaluate(
         &config,
         &store,
@@ -36,14 +36,13 @@ fn generate_status_page_data(
     config: &config::ConfigManager,
     manager: &StatusManager,
 ) -> Result<StatusPageData> {
-    let rules = |name| config.get_conditions_for_rule(name).unwrap();
-    let health = Health {
-        overall: manager.status_overall(rules("eessi_status")),
-        stratum0: manager.status_stratum0(rules("stratum0_servers")),
-        stratum1: manager.status_stratum1(rules("stratum1_servers")),
-        syncservers: manager.status_syncserver(rules("sync_servers")),
-    };
-    status_presentation::format::generate_status_page_data(config, manager, &health, Utc::now())
+    let health = config.health(manager);
+    status_presentation::format::generate_status_page_data(
+        config,
+        manager,
+        &health,
+        Timestamp::now(),
+    )
 }
 
 use status_domain::observations::{
@@ -138,6 +137,9 @@ fn partial_stratum0_uses_the_first_successful_reference_per_repository_for_grace
         assert_eq!(grace.remaining_seconds, 600);
         assert_eq!(grace.first_observed_at, 1000);
     }
+    let summaries = manager.repositories();
+    assert_eq!(summaries[0].stratum0_revision, Some(22));
+    assert_eq!(summaries[1].stratum0_revision, Some(12));
     let observations = tracker.state().observations();
     assert_eq!(observations["repo"].revisions(), &[(12, 1000)].into());
     assert_eq!(observations["other-repo"].revisions(), &[(22, 1000)].into());
@@ -618,7 +620,7 @@ fn grace_is_visible_in_html_json_and_aggregate_health() {
     let metrics = status_presentation::format::generate_prometheus_metrics(
         &data,
         &manager,
-        &Utc::now(),
+        &Timestamp::now(),
         None,
     );
     assert!(metrics
@@ -661,7 +663,7 @@ fn repository_overview_and_metrics_follow_replica_health(
     let metrics = status_presentation::format::generate_prometheus_metrics(
         &data,
         &manager,
-        &Utc::now(),
+        &Timestamp::now(),
         None,
     );
     for prefix in [

@@ -284,18 +284,23 @@ pub struct Alerting {
     routes: Vec<Route>,
     fingerprint: String,
 }
+fn hex_digest(input: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for byte in Sha256::digest(input) {
+        write!(result, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    result
+}
+
 impl Alerting {
     pub fn new(namespace: Id, routes: Vec<Route>) -> Result<Self> {
         let mut ids = BTreeSet::new();
         if routes.len() > 32 || routes.iter().any(|r| !ids.insert(r.id())) {
             return Err(AlertError::Invalid("too many or duplicate routes"));
         }
-        let fingerprint = Sha256::digest(
-            serde_json::to_vec(&(&namespace, &routes)).expect("serializable policies"),
-        )
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+        let fingerprint =
+            hex_digest(serde_json::to_vec(&(&namespace, &routes)).expect("serializable policies"));
         Ok(Self {
             namespace,
             routes,
@@ -384,17 +389,14 @@ impl Alerting {
                         return Err(AlertError::Capacity);
                     }
                     state.sequence = state.sequence.checked_add(1).ok_or(AlertError::Capacity)?;
-                    let id = Sha256::digest(format!(
+                    let id = hex_digest(format!(
                         "{}:{}:{}:{}:{}",
                         self.namespace.as_str(),
                         route.id.as_str(),
                         component.id().as_str(),
                         now.seconds(),
                         state.sequence
-                    ))
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
+                    ));
                     state.pending.insert(
                         state.sequence,
                         Pending {

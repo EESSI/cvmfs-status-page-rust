@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use cvmfs_status_page_rust::updater::{Binary, MaintenanceCommand};
-use status_application::{config::ConfigManager, Generator, OutputPaths};
+use status_application::{Generator, OutputPaths};
 use status_presentation::Presentation;
 use status_sources::NetworkSource;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -26,6 +26,18 @@ struct Opt {
     )]
     destination: PathBuf,
 
+    /// Store templates, history and generation state separately from public files.
+    #[arg(long)]
+    state_directory: Option<PathBuf>,
+
+    /// Validate configuration, rules and output paths without writing files or scraping.
+    #[arg(long, conflicts_with = "show_config")]
+    check_config: bool,
+
+    /// Omit Grafana settings, history paths and server contacts from status output.
+    #[arg(long)]
+    redact_metadata: bool,
+
     #[arg(
         short,
         long,
@@ -46,7 +58,7 @@ struct Opt {
         default_value = "index.html",
         help = "Filename for the generated status page, will be placed in the destination directory."
     )]
-    output_file: PathBuf,
+    output_file: String,
 
     #[arg(
         short,
@@ -54,26 +66,26 @@ struct Opt {
         default_value = "status.json",
         help = "Filename for the generated JSON status, will be placed in the destination directory."
     )]
-    json_output_file: PathBuf,
+    json_output_file: String,
 
     #[arg(
         long,
         default_value = "trends.html",
         help = "Filename for the generated trends page, will be placed in the destination directory."
     )]
-    trends_output_file: PathBuf,
+    trends_output_file: String,
 
     #[arg(
         long,
         default_value = "trends.json",
         help = "Filename for the generated trends JSON, will be placed in the destination directory."
     )]
-    trends_json_output_file: PathBuf,
+    trends_json_output_file: String,
 
     #[arg(
         short,
         long,
-        help = "Generate a prometheus-style metrics/index.html in the destination directory."
+        help = "Generate Prometheus metrics in the destination directory."
     )]
     prometheus_metrics: bool,
 }
@@ -88,41 +100,72 @@ fn main() -> Result<()> {
 }
 
 async fn generate(args: Opt) -> Result<()> {
-    let config = ConfigManager::new(
-        args.configuration
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("invalid configuration path"))?,
-    )?;
+    let config = cvmfs_status_page_rust::load_config(&args.configuration)?;
     if args.show_config {
         println!("{}", config.as_json());
         return Ok(());
     }
+    let source = NetworkSource::new(&config, args.redact_metadata)?;
     let paths = OutputPaths::new(
-        args.output_file.to_string_lossy().into_owned(),
-        args.json_output_file.to_string_lossy().into_owned(),
-        args.trends_output_file.to_string_lossy().into_owned(),
-        args.trends_json_output_file.to_string_lossy().into_owned(),
+        args.output_file,
+        args.json_output_file,
+        args.trends_output_file,
+        args.trends_json_output_file,
         args.prometheus_metrics,
     )?;
-    let storage = cvmfs_status_page_rust::storage(&args.destination, &config)?;
-    let presentation = Arc::new(Presentation::destination(
-        paths,
+    let state_root = args.state_directory.as_deref().unwrap_or(&args.destination);
+    let separate = status_presentation::dependencies::validate_export(
+        &paths,
         &args.destination,
-        args.force_resource_creation,
-    )?);
+        state_root,
+        &args.configuration,
+        &config.config().history,
+    )?;
+    if args.check_config {
+        let http = config
+            .config()
+            .servers
+            .iter()
+            .filter(|s| s.uses_http())
+            .count();
+        if http > 0 {
+            eprintln!("CVMFS uses HTTP for {http} configured server(s). Status observations are unauthenticated. The monitor does not verify manifest signatures.");
+        }
+        return Ok(());
+    }
+    let _output_lock = separate
+        .then(|| status_storage_fs::lock_directory(&args.destination))
+        .transpose()?;
+    let storage = cvmfs_status_page_rust::storage(state_root, &config)?;
+    let presentation = Arc::new(
+        Presentation::destination_with_state(
+            paths,
+            &args.destination,
+            state_root,
+            args.force_resource_creation,
+        )?
+        .with_redacted_metadata(args.redact_metadata),
+    );
     let compatibility = presentation.compatibility(&config);
+    let history_enabled = config.config().history.enabled;
     let generator = Generator::new(
-        config.clone(),
+        config,
         storage,
-        Arc::new(NetworkSource::new(config)),
+        Arc::new(source),
         presentation,
         compatibility,
     );
-    let (bundle, _) = generator
+    let (bundle, warnings) = generator
         .generate(Duration::from_secs(120))
         .await?
         .into_parts();
+    let missing_history = history_enabled && bundle.get("history.json").is_none();
     tokio::task::spawn_blocking(move || status_presentation::export(&bundle, &args.destination))
         .await??;
+    anyhow::ensure!(
+        !missing_history,
+        "published current status without history: {}",
+        warnings.join(", ")
+    );
     Ok(())
 }

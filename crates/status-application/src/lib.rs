@@ -2,8 +2,8 @@
 pub mod config;
 pub mod publication;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use jiff::Timestamp;
 use status_domain::observations::ScrapedServer;
 use status_domain::{
     derived::{self, DerivedMetrics},
@@ -19,7 +19,7 @@ use std::{sync::Arc, time::Duration};
 #[derive(Debug, Clone)]
 pub struct ExternalSnapshot {
     pub source: String,
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     pub stratum1_disk_usage: Vec<DiskUsagePoint>,
 }
 /// A complete batch of domain observations and optional external measurements.
@@ -67,6 +67,7 @@ impl OutputPaths {
             paths.trends_html(),
             paths.trends_json(),
             "history.json",
+            "history-summary.json",
             "metrics",
         ];
         for (i, a) in names.iter().enumerate() {
@@ -114,9 +115,10 @@ pub struct Evaluation {
     history: Option<HistoryResult>,
     derived: Option<DerivedMetrics>,
     external: Option<ExternalSnapshot>,
-    run_start: DateTime<Utc>,
-    evaluated_at: DateTime<Utc>,
+    run_start: Timestamp,
+    evaluated_at: Timestamp,
     warnings: Vec<String>,
+    storage_degraded: bool,
 }
 impl Evaluation {
     pub fn config(&self) -> &config::ConfigManager {
@@ -137,10 +139,10 @@ impl Evaluation {
     pub fn external(&self) -> Option<&ExternalSnapshot> {
         self.external.as_ref()
     }
-    pub fn run_start(&self) -> DateTime<Utc> {
+    pub fn run_start(&self) -> Timestamp {
         self.run_start
     }
-    pub fn evaluated_at(&self) -> DateTime<Utc> {
+    pub fn evaluated_at(&self) -> Timestamp {
         self.evaluated_at
     }
     pub fn warnings(&self) -> &[String] {
@@ -152,16 +154,17 @@ pub fn evaluate(
     config: &config::ConfigManager,
     storage: &Storage,
     observations: Observations,
-    run_start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    run_start: Timestamp,
+    now: Timestamp,
 ) -> Result<Evaluation> {
-    let cfg = config.get_config();
+    let cfg = config.config();
     let mut warnings = vec![];
+    let mut storage_degraded = false;
     let manager = if cfg.replication_grace_seconds > 0 {
         let with_grace = || -> Result<StatusManager> {
             let mut tracker = storage.load_replication(ReplicationRequest::new(
                 cfg.replication_grace_seconds,
-                now.timestamp(),
+                now.as_second(),
             ))?;
             let manager = StatusManager::new(&observations.servers, Some(&mut tracker));
             storage.save_replication(&tracker)?;
@@ -170,6 +173,7 @@ pub fn evaluate(
         match with_grace() {
             Ok(manager) => manager,
             Err(err) => {
+                storage_degraded = true;
                 warnings.push(format!(
                     "replication grace unavailable; using immediate checks: {err:#}"
                 ));
@@ -179,35 +183,35 @@ pub fn evaluate(
     } else {
         StatusManager::new(&observations.servers, None)
     };
-    let conditions = |name| {
-        config
-            .get_conditions_for_rule(name)
-            .context("validated rule missing")
-    };
-    let health = Health {
-        overall: manager.status_overall(conditions("eessi_status")?),
-        stratum0: manager.status_stratum0(conditions("stratum0_servers")?),
-        stratum1: manager.status_stratum1(conditions("stratum1_servers")?),
-        syncservers: manager.status_syncserver(conditions("sync_servers")?),
-    };
+    let health = config.health(&manager);
     let history = if cfg.history.enabled {
         let point = observations
             .external
             .as_ref()
             .and_then(|s| s.stratum1_disk_usage.last().copied());
-        let sample = Snapshot::from_current_state(&health, &manager, run_start, now, point);
+        let mut sample = Snapshot::from_current_state(&health, &manager, run_start, now, point);
+        sample.freeze_serving(&config.expected_repositories());
+        // Daily bars, uptime/incident statistics and disk trends use independent windows.
+        let trend_days = match &cfg.external_metrics {
+            Some(config::ExternalMetricsConfig::Grafana(g)) => {
+                g.stratum1_disk_usage.range_weeks * 7
+            }
+            None => 0,
+        };
         match storage.record_history(HistoryRequest::new(
             sample,
             now,
-            cfg.history.bucket_window_days,
+            cfg.history.bucket_window_days.max(90).max(trend_days),
         )) {
             Ok(history) => {
                 if let Some(h) = &history {
+                    storage_degraded |= !h.warnings().is_empty();
                     warnings.extend_from_slice(h.warnings());
                 }
                 history
             }
             Err(err) => {
+                storage_degraded = true;
                 warnings.push(format!("history unavailable: {err}"));
                 None
             }
@@ -215,14 +219,9 @@ pub fn evaluate(
     } else {
         None
     };
-    let derived = history.as_ref().map(|h| {
-        derived::derive(
-            h.view(),
-            now,
-            cfg.history.bucket_window_days,
-            &cfg.repositories,
-        )
-    });
+    let derived = history
+        .as_ref()
+        .map(|h| derived::derive(h.view(), now, cfg.history.bucket_window_days));
     for warning in &warnings {
         log::warn!("{warning}");
     }
@@ -236,6 +235,7 @@ pub fn evaluate(
         run_start,
         evaluated_at: now,
         warnings,
+        storage_degraded,
     })
 }
 #[derive(Clone)]
@@ -249,8 +249,13 @@ pub struct Generator {
 pub struct Generation {
     bundle: PublicBundle,
     warnings: Vec<String>,
+    storage_degraded: bool,
 }
 impl Generation {
+    /// Whether a persistence error or quarantined record affected this publication.
+    pub fn storage_degraded(&self) -> bool {
+        self.storage_degraded
+    }
     pub fn into_parts(self) -> (PublicBundle, Vec<String>) {
         (self.bundle, self.warnings)
     }
@@ -275,7 +280,7 @@ impl Generator {
         Ok(self.storage.recover(&self.compatibility)?)
     }
     pub async fn generate(&self, deadline: Duration) -> Result<Generation> {
-        let run_start = Utc::now();
+        let run_start = Timestamp::now();
         let observations = self.source.collect(deadline).await?;
         self.generate_observed(observations, run_start).await
     }
@@ -283,7 +288,7 @@ impl Generator {
     pub async fn generate_observed(
         &self,
         observations: Observations,
-        run_start: DateTime<Utc>,
+        run_start: Timestamp,
     ) -> Result<Generation> {
         let generator = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -292,7 +297,7 @@ impl Generator {
                 &generator.storage,
                 observations,
                 run_start,
-                Utc::now(),
+                Timestamp::now(),
             )?;
             let bundle = generator
                 .renderer
@@ -301,6 +306,7 @@ impl Generator {
             Ok(Generation {
                 bundle,
                 warnings: evaluation.warnings,
+                storage_degraded: evaluation.storage_degraded,
             })
         })
         .await

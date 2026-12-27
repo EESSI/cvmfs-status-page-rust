@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use status_domain::rules::Rules;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub use status_domain::rules::{Condition, Rule};
 
@@ -14,8 +16,14 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub struct ConfigManager {
-    config: ConfigFile,
-    selection: RepositorySelection,
+    config: Arc<ConfigFile>,
+    selection: Arc<RepositorySelection>,
+    rules: Arc<Rules>,
+}
+
+// Missing is valid for the unused address field. An explicit null is not an address.
+fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
 }
 
 /// Application-owned configuration preserves legacy hostname serialization.
@@ -27,9 +35,17 @@ pub struct ServerConfig {
 }
 #[derive(Deserialize, Serialize)]
 struct ServerConfigInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     hostname: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     endpoint: Option<String>,
     server_type: ServerType,
     #[serde(default)]
@@ -68,6 +84,10 @@ impl From<ServerConfig> for ServerConfigInput {
     }
 }
 impl ServerConfig {
+    /// Whether status observations travel over plain HTTP.
+    pub fn uses_http(&self) -> bool {
+        self.server.endpoint().as_url().scheme() == "http"
+    }
     pub fn scraper_server(&self) -> &Server {
         &self.server
     }
@@ -126,6 +146,9 @@ fn default_step() -> String {
 pub struct ConfigFile {
     pub meta: ConfigSection,
     pub servers: Vec<ServerConfig>,
+    /// Opt in only for deployments whose CVMFS servers all support HTTPS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_cvmfs_https: bool,
     pub repositories: Vec<String>,
     #[serde(default = "scrape_only_explicit_repositories")]
     pub limit_scraping_to_repositories: bool,
@@ -191,6 +214,13 @@ pub struct Stratum1DiskUsageConfig {
     pub instance_regex: String,
 }
 
+impl Stratum1DiskUsageConfig {
+    pub fn sample_window(&self, now: jiff::Timestamp) -> std::ops::RangeInclusive<i64> {
+        let end = now.as_second();
+        end - i64::from(self.range_weeks) * 7 * 86_400..=end
+    }
+}
+
 impl ConfigManager {
     pub fn new(filename: &str) -> anyhow::Result<Self> {
         Self::try_from_config(serde_json::from_reader(BufReader::new(File::open(
@@ -200,6 +230,11 @@ impl ConfigManager {
     pub fn try_from_config(config: ConfigFile) -> anyhow::Result<Self> {
         let mut hosts = BTreeSet::new();
         for server in &config.servers {
+            anyhow::ensure!(
+                !config.require_cvmfs_https || !server.uses_http(),
+                "require_cvmfs_https needs an explicit https:// endpoint for {}",
+                server.scraper_server().hostname()
+            );
             anyhow::ensure!(
                 hosts.insert(server.scraper_server().hostname()),
                 "duplicate server hostname: {}",
@@ -220,9 +255,6 @@ impl ConfigManager {
             repositories.len() + ignored.len() <= 10_000,
             "too many configured repositories"
         );
-        let effective_s3 = repositories
-            .iter()
-            .any(|name| config.limit_scraping_to_repositories || !ignored.contains(name));
         let selection = if config.limit_scraping_to_repositories {
             RepositorySelection::only(repositories)
         } else {
@@ -248,38 +280,37 @@ impl ConfigManager {
                 .servers
                 .iter()
                 .any(|s| s.scraper_server().backend_type() == ServerBackendType::S3)
-                || effective_s3,
+                || selection.explicit_repositories().next().is_some(),
             "S3 servers require a nonempty effective repository selection"
         );
         anyhow::ensure!(
             config.history.bucket_window_days > 0 && config.history.bucket_window_days <= 36500,
             "invalid history window"
         );
-        for id in [
-            "eessi_status",
-            "stratum0_servers",
-            "stratum1_servers",
-            "sync_servers",
-        ] {
-            anyhow::ensure!(config.rules.iter().any(|r| r.id == id), "missing rule {id}");
-        }
-        Ok(Self { config, selection })
+        let rules = Arc::new(Rules::compile(&config.rules)?);
+        Ok(Self {
+            config: Arc::new(config),
+            selection: Arc::new(selection),
+            rules,
+        })
+    }
+    pub fn config(&self) -> &ConfigFile {
+        &self.config
+    }
+    pub fn expected_repositories(&self) -> Vec<String> {
+        self.selection
+            .explicit_repositories()
+            .map(ToString::to_string)
+            .collect()
     }
     pub fn repository_selection(&self) -> &RepositorySelection {
         &self.selection
     }
     pub fn as_json(&self) -> String {
-        serde_json::to_string_pretty(&self.config).expect("serializable configuration")
+        serde_json::to_string_pretty(self.config()).expect("serializable configuration")
     }
-    pub fn get_config(&self) -> ConfigFile {
-        self.config.clone()
-    }
-    pub fn get_conditions_for_rule(&self, rule_id: &str) -> Option<Vec<Condition>> {
-        self.config
-            .rules
-            .iter()
-            .find(|r| r.id == rule_id)
-            .map(|r| r.conditions.clone())
+    pub fn health(&self, manager: &status_domain::models::StatusManager) -> status_domain::Health {
+        self.rules.evaluate(manager)
     }
 }
 #[cfg(test)]
@@ -303,6 +334,8 @@ mod tests {
 
     #[parameterized(
         both = { serde_json::json!({"hostname":"example.com", "endpoint":"https://example.com"}) },
+        null_hostname = { serde_json::json!({"hostname":null, "endpoint":"https://example.com"}) },
+        null_endpoint = { serde_json::json!({"hostname":"example.com", "endpoint":null}) },
         neither = { serde_json::json!({}) },
         path = { serde_json::json!({"endpoint":"https://example.com/path"}) },
         ipv6 = { serde_json::json!({"endpoint":"http://[::1]"}) }
@@ -311,6 +344,27 @@ mod tests {
         let mut input = input;
         input["server_type"] = "Stratum1".into();
         assert!(serde_json::from_value::<ServerConfig>(input).is_err());
+    }
+
+    #[test]
+    fn http_is_supported_by_default_and_https_policy_is_opt_in() {
+        let mut config: ConfigFile =
+            serde_json::from_str(include_str!("../../../config.json")).unwrap();
+        for address in [
+            serde_json::json!({"hostname":"example.org","server_type":"Stratum1"}),
+            serde_json::json!({"endpoint":"http://example.org:8000","server_type":"Stratum1"}),
+        ] {
+            config.servers = vec![serde_json::from_value(address).unwrap()];
+            config.require_cvmfs_https = false;
+            assert!(ConfigManager::try_from_config(config.clone()).is_ok());
+            config.require_cvmfs_https = true;
+            assert!(ConfigManager::try_from_config(config.clone()).is_err());
+        }
+        config.servers = serde_json::from_value(serde_json::json!([
+            {"endpoint":"https://example.org","server_type":"Stratum1"}
+        ]))
+        .unwrap();
+        assert!(ConfigManager::try_from_config(config).is_ok());
     }
 
     #[test]
@@ -334,6 +388,26 @@ mod tests {
             serde_json::from_str(include_str!("../../../config.json")).unwrap();
         config.repositories = vec![name.into()];
         assert!(ConfigManager::try_from_config(config).is_err());
+    }
+
+    #[test]
+    fn history_uses_the_effective_selection_without_reordering_the_public_config() {
+        let mut config: ConfigFile =
+            serde_json::from_str(include_str!("../../../config.json")).unwrap();
+        config.repositories = ["z.test", "ignored.test", "a.test", "z.test"]
+            .map(String::from)
+            .to_vec();
+        config.ignored_repositories = vec!["ignored.test".into()];
+        config.limit_scraping_to_repositories = false;
+        let discover = ConfigManager::try_from_config(config.clone()).unwrap();
+        assert_eq!(discover.expected_repositories(), ["a.test", "z.test"]);
+        assert_eq!(discover.config().repositories, config.repositories);
+        config.limit_scraping_to_repositories = true;
+        let only = ConfigManager::try_from_config(config).unwrap();
+        assert_eq!(
+            only.expected_repositories(),
+            ["a.test", "ignored.test", "z.test"]
+        );
     }
 
     #[parameterized(discovery_excludes = { false, false }, only_ignores_excludes = { true, true })]
@@ -387,6 +461,7 @@ mod tests {
                 repo_url: "https://example.com".to_string(),
                 repo_url_text: "example.com".to_string(),
             },
+            require_cvmfs_https: false,
             servers: vec![serde_json::from_value(serde_json::json!({"hostname":"example.com", "backend_type":"CVMFS", "server_type":"Stratum1"})).unwrap()],
             repositories: vec![],
             ignored_repositories: vec![],
@@ -400,7 +475,7 @@ mod tests {
         };
 
         let manager = ConfigManager::try_from_config(config).unwrap();
-        assert!(manager.get_config().repositories.is_empty());
+        assert!(manager.config().repositories.is_empty());
     }
 
     #[test]
@@ -413,6 +488,7 @@ mod tests {
                 repo_url: "https://example.com".to_string(),
                 repo_url_text: "example.com".to_string(),
             },
+            require_cvmfs_https: false,
             servers: vec![serde_json::from_value(serde_json::json!({"hostname":"example.com", "backend_type":"S3", "server_type":"Stratum1"})).unwrap()],
             repositories: vec![],
             ignored_repositories: vec![],

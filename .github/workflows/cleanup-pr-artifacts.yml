@@ -7,7 +7,6 @@ on:
 
 permissions:
   actions: write
-  contents: read
 
 jobs:
   cleanup:
@@ -19,13 +18,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPOSITORY: ${{ github.repository }}
+        shell: bash
         run: |
-          prefix="pr-${PR_NUMBER}-"
-          gh api --paginate "repos/${REPOSITORY}/actions/artifacts" \
-            --jq '.artifacts[] | select(.name | startswith("'"${prefix}"'")) | .id' \
-            | while read -r artifact_id; do
-                if [ -n "$artifact_id" ]; then
-                  gh api --method DELETE "repos/${REPOSITORY}/actions/artifacts/${artifact_id}"
-                fi
-              done
+          # Deletions shift page boundaries. Wait for the full listing to succeed.
+          endpoint="repos/${GITHUB_REPOSITORY}/actions/artifacts"
+          ids="${RUNNER_TEMP}/artifact-ids"
+          gh api --paginate "${endpoint}?per_page=100" \
+            --jq ".artifacts[] | select(.name | startswith(\"pr-${PR_NUMBER}-\")) | .id" > "$ids"
+          while read -r id; do
+            [[ "$id" =~ ^[0-9]+$ ]] || continue
+            gh api --method DELETE "${endpoint}/${id}"
+          done < "$ids"

@@ -6,6 +6,9 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   BINARY_NAME: cvmfs-status-page-rust
@@ -17,13 +20,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check installer
         run: |
           sh -n scripts/install.sh
           sh -n scripts/check-static-binary.sh
-          shellcheck scripts/install.sh scripts/check-static-binary.sh
+          sh -n scripts/package.sh
+          shellcheck scripts/install.sh scripts/check-static-binary.sh scripts/package.sh
           python3 tests/test_install.py
 
       - name: Test live capture and replay tooling
@@ -37,7 +43,7 @@ jobs:
           echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -64,11 +70,16 @@ jobs:
           python3 tests/test_build_context.py
 
       - name: Lint Markdown
-        run: npx --yes markdownlint-cli2 '**/*.md' '#target' '#.html-reference' '#.live-reference'
+        run: npx --yes markdownlint-cli2@0.25.0 '**/*.md' '#target' '#.html-reference' '#.live-reference'
+
+      - name: Check locked dependencies against RustSec
+        run: |
+          cargo install --locked --version 0.23.0 --no-default-features cargo-audit
+          cargo audit
 
       # Pin pre-migration main so this remains an independent reference after merging.
       - name: Checkout HTML reference
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: bc44664b95cd2a2a9d25fa9670b6cfdfbc3dd20a
           path: .html-reference
@@ -107,7 +118,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install musl build dependencies
         run: |
@@ -122,7 +135,7 @@ jobs:
           echo "version=$(rustc --version)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -148,18 +161,10 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          short_sha="${PR_HEAD_SHA::12}"
-          package="${BINARY_NAME}-pr-${PR_NUMBER}-${short_sha}-${TARGET}"
-          mkdir -p "dist/${package}"
-          cp "target/${TARGET}/release/${BINARY_NAME}" "target/${TARGET}/release/cvmfs-status-server" "dist/${package}/"
-          cp README.md CHANGELOG.md "dist/${package}/"
-          tar -C dist -czf "dist/${package}.tar.gz" "${package}"
-          cd dist
-          sha256sum "${package}.tar.gz" > "${package}.tar.gz.sha256"
+        run: sh scripts/package.sh "${BINARY_NAME}-pr-${PR_NUMBER}-${PR_HEAD_SHA::12}-${TARGET}"
 
       - name: Upload PR binary
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr-${{ github.event.pull_request.number }}-${{ env.TARGET }}
           path: |
@@ -180,7 +185,9 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check workspace build context
         run: python3 tests/test_build_context.py
       - name: Build production image

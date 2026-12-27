@@ -1,10 +1,11 @@
 //! Filesystem adapter: exclusive ownership, legacy state formats and durable bundles.
+mod bundle;
 mod history;
 mod replication;
 use anyhow::{Context, Result};
-use chrono::Utc;
 use fs2::FileExt;
 use history::{HistoryConfig, HistoryStore};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use status_domain::replication::ReplicationTracker;
 use status_storage::{
@@ -14,9 +15,11 @@ use status_storage::{
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Mutex,
 };
+
+const STAGING_SUFFIX_LENGTH: usize = 6;
 
 #[derive(Debug, thiserror::Error)]
 enum FileError {
@@ -44,6 +47,7 @@ pub struct HistoryOptions {
     repositories: Vec<String>,
 }
 impl HistoryOptions {
+    #[must_use]
     pub fn new(
         directory: PathBuf,
         retention_raw: u32,
@@ -64,18 +68,86 @@ struct FileStore {
     _locks: Vec<File>,
     mutation: Mutex<()>,
 }
-/// Paths are resolved only here. Relative history paths are relative to state.
-pub fn open(root: &Path, history: Option<HistoryOptions>) -> status_storage::Result<Storage> {
+
+/// Create an export directory if necessary and hold its writer lock until drop.
+///
+/// # Errors
+/// Returns an error if the directory cannot be created or exclusively locked.
+pub fn lock_directory(root: &Path) -> status_storage::Result<File> {
     boundary(create_directories(root))?;
-    let mut locks = vec![lock(root)?];
+    lock(root)
+}
+
+// A configured state root may itself live under a system alias such as /tmp.
+// Check only the relative components the history setting adds to it.
+fn history_directory(root: &Path, configured: &Path) -> Result<PathBuf> {
+    let relative = if configured.is_absolute() {
+        let Ok(suffix) = configured.strip_prefix(std::path::absolute(root)?) else {
+            return Ok(configured.to_path_buf());
+        };
+        suffix
+    } else {
+        configured
+    };
+    let mut directory = root.to_path_buf();
+    for component in relative.components() {
+        let name = match component {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            _ => anyhow::bail!("relative history.directory must stay inside the state directory"),
+        };
+        if directory == root {
+            let reserved = [
+                "generations",
+                ".writer.lock",
+                "committed.json",
+                "previous-committed.json",
+                "replication-state.json",
+            ];
+            anyhow::ensure!(
+                !reserved
+                    .iter()
+                    .any(|entry| name.eq_ignore_ascii_case(std::ffi::OsStr::new(entry))),
+                "history.directory overlaps reserved state"
+            );
+        }
+        directory.push(name);
+        reject_symlink(&directory)?;
+    }
+    Ok(directory)
+}
+
+fn reject_symlink(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(meta) => anyhow::ensure!(
+            !meta.is_symlink(),
+            "symlink in state path {}",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+/// Open a private store. Relative history paths are resolved under the state root.
+///
+/// # Errors
+/// Returns an error if the state directory is unavailable, a path is unsafe or another writer
+/// holds either lock. Other history-specific failures surface on the first append.
+pub fn open(root: &Path, history: Option<HistoryOptions>) -> status_storage::Result<Storage> {
+    boundary(reject_symlink(&root.join("generations")))?;
+    let history = history
+        .map(|mut options| {
+            options.directory = boundary(history_directory(root, &options.directory))?;
+            Ok::<_, StorageError>(options)
+        })
+        .transpose()?;
+    let mut locks = vec![lock_directory(root)?];
     let history = (|| -> status_storage::Result<Option<HistoryConfig>> {
         Ok(match history {
             Some(options) => {
-                let directory = if options.directory.is_absolute() {
-                    options.directory
-                } else {
-                    root.join(options.directory)
-                };
+                let directory = options.directory;
                 boundary(create_directories(&directory))?;
                 // A shared absolute history directory must also have one writer.
                 if boundary(fs::canonicalize(&directory).map_err(Into::into))?
@@ -104,8 +176,29 @@ pub fn open(root: &Path, history: Option<HistoryOptions>) -> status_storage::Res
         mutation: Mutex::new(()),
     }))
 }
+// Both the lock and the raw observation log must have a single stable name.
+fn check_private_file(path: &Path) -> Result<()> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    anyhow::ensure!(meta.is_file(), "expected regular file {}", path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            meta.nlink() == 1,
+            "refusing hard-linked file {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn lock(root: &Path) -> status_storage::Result<File> {
     let path = root.join(".writer.lock");
+    boundary(check_private_file(&path))?;
     let file = boundary((|| {
         let mut options = OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
@@ -149,6 +242,11 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     create_directories(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(contents)?;
+    persist(tmp, path)
+}
+
+fn persist(tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    let parent = path.parent().context("missing parent")?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     File::open(parent)?.sync_all()?;
@@ -156,6 +254,8 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Generation {
+    #[serde(default)]
+    format: bundle::Format,
     directory: String,
     checksum: String,
 }
@@ -164,87 +264,121 @@ struct Manifest {
     current: Option<Generation>,
     previous: Option<Generation>,
 }
+
+// Cleanup must never remove an arbitrary tree named "generation-..." or
+// ".staging-...". Verify both the writer's naming scheme and directory contents.
+fn cleanup_generation(path: &Path, name: &str) -> Result<()> {
+    let suffix = name.strip_prefix(".staging-").or_else(|| {
+        let (time, suffix) = name.strip_prefix("generation-")?.split_once("-staging-")?;
+        time.parse::<i64>().ok()?;
+        Some(suffix)
+    });
+    if !suffix.is_some_and(|s| {
+        s.len() == STAGING_SUFFIX_LENGTH && s.bytes().all(|b| b.is_ascii_alphanumeric())
+    }) || !path.symlink_metadata()?.is_dir()
+    {
+        return Ok(());
+    }
+    let mut file = None;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if file.is_some()
+            || !entry.file_type()?.is_file()
+            || (entry.file_name() != "bundle.json" && entry.file_name() != "bundle.bin")
+        {
+            return Ok(());
+        }
+        file = Some(entry.path());
+    }
+    if let Some(file) = file {
+        fs::remove_file(file)?;
+    }
+    fs::remove_dir(path)?;
+    Ok(())
+}
+
 impl FileStore {
-    fn manifest(&self) -> Result<Manifest> {
-        match fs::read(self.root.join("committed.json")) {
-            Ok(data) => Ok(serde_json::from_slice(&data)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Manifest::default()),
-            Err(e) => Err(e.into()),
-        }
-    }
-    fn read_generation(&self, generation: &Generation) -> Result<PublicBundle> {
-        anyhow::ensure!(
-            generation.directory.starts_with("generation-")
-                && !generation.directory.contains(['/', '\\', '.']),
-            "invalid generation name"
-        );
-        let bytes = fs::read(
-            self.root
-                .join("generations")
-                .join(&generation.directory)
-                .join("bundle.json"),
-        )?;
-        anyhow::ensure!(
-            digest(&bytes) == generation.checksum,
-            "generation checksum mismatch"
-        );
-        Ok(PublicBundle::decode(&bytes)?)
-    }
-    fn recover_inner(&self, compatibility: &str) -> Result<Option<PublicBundle>> {
-        // The backup manifest is itself a committed pointer, never a staging scan.
-        let mut manifests = vec![];
-        if let Ok(manifest) = self.manifest() {
-            manifests.push(manifest);
-        }
-        if let Ok(bytes) = fs::read(self.root.join("previous-committed.json")) {
-            if let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) {
-                manifests.push(manifest);
-            }
-        }
-        for manifest in manifests {
+    // Only committed pointers are candidates. Never promote a staging directory.
+    fn first_committed<T>(
+        &self,
+        mut accept: impl FnMut(&Generation, bytes::Bytes) -> Option<T>,
+    ) -> Result<Option<T>> {
+        for name in ["committed.json", "previous-committed.json"] {
+            let data = match fs::read(self.root.join(name)) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let Ok(manifest) = serde_json::from_slice::<Manifest>(&data) else {
+                log::warn!("invalid publication manifest {name}");
+                continue;
+            };
             for generation in [manifest.current, manifest.previous].into_iter().flatten() {
-                if let Ok(bundle) = self.read_generation(&generation) {
-                    if bundle.compatibility() == compatibility {
-                        return Ok(Some(bundle));
+                if !generation.directory.starts_with("generation-")
+                    || generation.directory.contains(['/', '\\', '.'])
+                {
+                    continue;
+                }
+                let path = self
+                    .root
+                    .join("generations")
+                    .join(&generation.directory)
+                    .join(generation.format.filename());
+                let bytes = match fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if digest(&bytes) == generation.checksum {
+                    if let Some(value) = accept(&generation, bytes.into()) {
+                        return Ok(Some(value));
                     }
                 }
             }
         }
         Ok(None)
     }
+
+    fn recover_inner(&self, compatibility: &str) -> Result<Option<PublicBundle>> {
+        self.first_committed(|generation, bytes| {
+            let bundle = bundle::decode(generation.format, bytes).ok()?;
+            (bundle.compatibility() == compatibility).then_some(bundle)
+        })
+    }
     fn commit_inner(&self, bundle: &PublicBundle) -> Result<()> {
         let root = self.root.join("generations");
+        reject_symlink(&root)?;
         create_directories(&root)?;
+        // Verify the previous file before allocating its replacement. The v2
+        // checksum covers both the validated writer index and every body.
+        let previous = self.first_committed(|generation, bytes| {
+            if matches!(generation.format, bundle::Format::Legacy) {
+                bundle::decode(generation.format, bytes).ok()?;
+            }
+            Some(generation.clone())
+        })?;
         let staging = tempfile::Builder::new()
             .prefix(".staging-")
+            .rand_bytes(STAGING_SUFFIX_LENGTH)
             .tempdir_in(&root)?;
-        let bytes = serde_json::to_vec(bundle)?;
-        atomic_write(&staging.path().join("bundle.json"), &bytes)?;
+        let format = bundle::Format::Indexed;
+        let bytes = bundle::encode(bundle)?;
+        atomic_write(&staging.path().join(format.filename()), &bytes)?;
         let suffix = staging
             .path()
             .file_name()
             .unwrap()
             .to_string_lossy()
             .replace('.', "");
-        let directory = format!("generation-{}-{suffix}", Utc::now().timestamp_micros());
+        let directory = format!("generation-{}-{suffix}", Timestamp::now().as_microsecond());
         let generation = Generation {
+            format,
             directory,
             checksum: digest(&bytes),
         };
+        drop(bytes);
         fs::rename(staging.path(), root.join(&generation.directory))?;
         File::open(&root)?.sync_all()?;
-        let old = self
-            .manifest()
-            .or_else(|_| -> Result<Manifest> {
-                Ok(serde_json::from_slice(&fs::read(
-                    self.root.join("previous-committed.json"),
-                )?)?)
-            })
-            .unwrap_or_default();
-        let previous = [old.current, old.previous]
-            .into_iter()
-            .flatten()
-            .find(|g| self.read_generation(g).is_ok());
         let backup = Manifest {
             current: previous.clone(),
             previous: None,
@@ -266,11 +400,10 @@ impl FileStore {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if (name.starts_with("generation-") || name.starts_with(".staging-"))
-                    && name != generation.directory
+                if name != generation.directory
                     && previous.as_ref().is_none_or(|p| name != p.directory)
                 {
-                    if let Err(err) = fs::remove_dir_all(entry.path()) {
+                    if let Err(err) = cleanup_generation(&entry.path(), &name) {
                         log::warn!("generation cleanup: {err}");
                     }
                 }
@@ -290,7 +423,10 @@ impl Backend for FileStore {
         ))
     }
     fn save_replication(&self, tracker: &ReplicationTracker) -> status_storage::Result<()> {
-        let _guard = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         boundary(atomic_write(
             &self.root.join("replication-state.json"),
             &boundary(replication::encode(tracker.state()))?,
@@ -305,23 +441,38 @@ impl Backend for FileStore {
             Ok(None) => return Ok(None),
             Err(message) => return Err(StorageError::Unavailable(message.clone())),
         };
-        let _guard = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         boundary((|| {
             let store = HistoryStore::open(cfg.clone())?;
+            // Keep the observation even if later maintenance or publication
+            // fails. A failed append or rotation must not present stale history.
+            store.append(request.sample()).context("history append")?;
+            let report = store
+                .compact_and_rotate(request.now(), request.days())
+                .context("history maintenance")?;
             let mut warnings = vec![];
-            if let Err(e) = store.append(request.sample()) {
-                warnings.push(format!("history append: {e}"));
+            if report.invalid_lines != 0 {
+                warnings.push(format!(
+                    "history quarantined {} malformed records in rejected-*.jsonl",
+                    report.invalid_lines
+                ));
             }
-            if let Err(e) = store.compact_and_rotate(request.now()) {
-                warnings.push(format!("history maintenance: {e}"));
+            let view = report.view;
+            if view.has_rolled_samples_90d(request.now()) {
+                log::info!("Daily rollups contribute to 90-day uptime. Incident times and recovery metrics cover only retained raw observations.");
             }
-            let view = store.load_for_window(request.now(), request.days())?;
-            let counts = store.counts().unwrap_or((view.raw.len(), view.daily.len()));
+            let counts = (view.raw_count, view.daily_count);
             Ok(Some(HistoryResult::new(view, counts, warnings)))
         })())
     }
     fn commit(&self, bundle: &PublicBundle) -> status_storage::Result<()> {
-        let _guard = self.mutation.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         boundary(self.commit_inner(bundle))
     }
     fn recover(&self, compatibility: &str) -> status_storage::Result<Option<PublicBundle>> {
@@ -353,6 +504,74 @@ mod tests {
         drop(store);
         assert!(open(dir.path(), None).is_ok());
     }
+
+    #[test]
+    fn private_state_conflicts_fail_before_history_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "../outside",
+            "history/../../outside",
+            "generations/generation-123",
+            "./previous-committed.json",
+            "replication-state.json",
+            ".writer.lock",
+        ] {
+            let state = dir.path().join("state");
+            let history = HistoryOptions::new(name.into(), 30, 90, vec![]);
+            assert!(open(&state, Some(history)).is_err(), "{name}");
+            assert!(!state.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_subtrees_cannot_redirect_writes_to_another_store() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), dir.path().join("link")).unwrap();
+        let history = HistoryOptions::new("link/nested".into(), 30, 90, vec![]);
+        assert!(open(dir.path(), Some(history)).is_err());
+        assert!(!outside.path().join("nested").exists());
+        symlink(outside.path(), dir.path().join("generations")).unwrap();
+        assert!(open(dir.path(), None).is_err());
+        symlink(outside.path().join("lock"), dir.path().join(".writer.lock")).unwrap();
+        assert!(lock_directory(dir.path()).is_err());
+        assert!(!outside.path().join("lock").exists());
+    }
+
+    #[test]
+    fn history_warnings_cover_quarantine_but_exclude_routine_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = HistoryOptions::new("history".into(), 0, 90, vec![]);
+        let store = open(dir.path(), Some(history)).unwrap();
+        let sample: status_domain::history::Snapshot = serde_json::from_value(serde_json::json!({
+            "v":1, "t":1_700_000_000, "run_duration_ms":1, "overall":"OK",
+            "categories":{}, "servers":{"host":{"type":"stratum1", "s":"FAILED", "repos":{}}}
+        }))
+        .unwrap();
+        let path = dir.path().join("history/snapshots.jsonl");
+        fs::write(
+            &path,
+            format!("{}\ntruncated", serde_json::to_string(&sample).unwrap()),
+        )
+        .unwrap();
+        let mut current = sample;
+        current.t += status_domain::history::DAY;
+        let now = Timestamp::from_second(current.t).unwrap();
+        let result = store
+            .record_history(HistoryRequest::new(current, now, 7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.counts(), (1, 1));
+        assert!(result
+            .warnings()
+            .iter()
+            .any(|msg| msg.contains("quarantined 1")));
+        assert_eq!(result.warnings().len(), 1);
+        assert!(result.view().has_rolled_samples_90d(now));
+    }
+
     #[test]
     fn shared_history_has_exclusive_writer() {
         let dir = tempfile::tempdir().unwrap();
@@ -400,7 +619,7 @@ mod recovery_tests {
             dir.path()
                 .join("generations")
                 .join(manifest.current.unwrap().directory)
-                .join("bundle.json"),
+                .join("bundle.bin"),
             b"incomplete",
         )
         .unwrap();
@@ -417,6 +636,65 @@ mod recovery_tests {
         );
         assert!(store.recover("other renderer").unwrap().is_none());
     }
+    #[test]
+    fn commit_after_losing_the_primary_preserves_the_valid_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = open(dir.path(), None)?;
+        store.commit(&bundle("first", "same"))?;
+        store.commit(&bundle("second", "same"))?;
+        let primary = dir.path().join("committed.json");
+        fs::remove_file(&primary)?;
+        store.commit(&bundle("third", "same"))?;
+        let manifest: Manifest = serde_json::from_slice(&fs::read(&primary)?)?;
+        let current = dir
+            .path()
+            .join("generations")
+            .join(manifest.current.unwrap().directory);
+        fs::remove_dir_all(current)?;
+        let recovered = store
+            .recover("same")?
+            .expect("backup retained after commit");
+        assert_eq!(recovered.get("index.html").unwrap().body(), b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_json_generations_remain_recoverable_after_upgrade() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = open(dir.path(), None)?;
+        let old = serde_json::to_vec(&bundle("old", "legacy"))?;
+        let path = dir.path().join("generations/generation-123-staging-Xy1234");
+        fs::create_dir_all(&path)?;
+        fs::write(path.join("bundle.json"), &old)?;
+        fs::write(
+            dir.path().join("committed.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "current": {"directory":"generation-123-staging-Xy1234", "checksum":digest(&old)},
+                "previous": null
+            }))?,
+        )?;
+        store.commit(&bundle("new", "new"))?;
+        assert_eq!(
+            store
+                .recover("legacy")?
+                .unwrap()
+                .get("index.html")
+                .unwrap()
+                .body(),
+            b"old"
+        );
+        assert_eq!(
+            store
+                .recover("new")?
+                .unwrap()
+                .get("index.html")
+                .unwrap()
+                .body(),
+            b"new"
+        );
+        Ok(())
+    }
+
     #[test]
     fn corrupted_manifest_uses_backup_pointer() {
         let dir = tempfile::tempdir().unwrap();
@@ -464,14 +742,15 @@ mod recovery_tests {
         )
         .unwrap();
         store.commit(&bundle("good", "same")).unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let snapshot = status_domain::history::Snapshot {
             v: 1,
-            t: now.timestamp(),
+            t: now.as_second(),
             run_duration_ms: 0,
             overall: status_domain::models::Status::FAILED,
             categories: BTreeMap::new(),
             servers: BTreeMap::new(),
+            origin_overrides: BTreeMap::new(),
             ext: None,
         };
         assert!(store
@@ -491,6 +770,33 @@ mod recovery_tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn cleanup_preserves_unrecognized_names_and_unexpected_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), None).unwrap();
+        let root = dir.path().join("generations");
+        for name in [
+            "generation-backup",
+            ".staging-saved",
+            "generation-123-staging-Abc123",
+        ] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("notes"), b"private").unwrap();
+        }
+        let abandoned = root.join(".staging-K8tFg2");
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("bundle.json"), b"truncated").unwrap();
+        store.commit(&bundle("new", "same")).unwrap();
+        for name in [
+            "generation-backup",
+            ".staging-saved",
+            "generation-123-staging-Abc123",
+        ] {
+            assert_eq!(fs::read(root.join(name).join("notes")).unwrap(), b"private");
+        }
+        assert!(!abandoned.exists());
     }
     #[cfg(unix)]
     #[test]
@@ -514,7 +820,7 @@ mod recovery_tests {
             .unwrap()
             .path();
         assert_eq!(
-            fs::metadata(generation.join("bundle.json"))
+            fs::metadata(generation.join("bundle.bin"))
                 .unwrap()
                 .permissions()
                 .mode()

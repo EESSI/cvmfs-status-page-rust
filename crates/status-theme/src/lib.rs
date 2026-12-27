@@ -33,12 +33,11 @@ impl Renderer for Theme {
     ) -> Result<PublicBundle, RenderError> {
         let mut context = Context::new();
         context.insert("page", document);
-        let generated_at =
-            chrono::DateTime::from_timestamp(document.generated_at().seconds() as i64, 0)
-                .ok_or_else(|| RenderError("invalid timestamp".into()))?;
+        let generated_at = jiff::Timestamp::from_second(document.generated_at().seconds() as i64)
+            .map_err(|_| RenderError("invalid timestamp".into()))?;
         context.insert(
             "generated_at",
-            &generated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+            &generated_at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
         );
         let html = self
             .tera

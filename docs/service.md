@@ -1,6 +1,6 @@
 # Running the status service
 
-Release v0.0.3 adds `cvmfs-status-server` alongside the retained
+Release v0.0.4 includes `cvmfs-status-server` alongside the retained
 `cvmfs-status-page-rust` generator. Both binaries use the same collection,
 evaluation, history and presentation pipeline. Existing `config.json`, public
 JSON schemas, metric families and destination template customization remain
@@ -8,7 +8,7 @@ supported within the [documented compatibility scope](compatibility.md#what-outp
 Both binaries have [upgrade requirements](compatibility.md#changes-affecting-cron-users),
 including writer locks, path/template restrictions and configuration limits.
 The generator can still run under cron; adopting the service is optional.
-Both binaries are included in the v0.0.3 release archives; see the
+Both binaries are included in the v0.0.4 release archives; see the
 [manual installation steps](../README.md#manual-prebuilt-install). You can also
 build both with `cargo build --release --locked`. For a source build:
 
@@ -46,13 +46,25 @@ working directory. The operational settings never appear in `status.json.config`
 | `trends_output_file` / `--trends-output-file` | `trends.html` |
 | `trends_json_output_file` / `--trends-json-output-file` | `trends.json` |
 | `prometheus_metrics` / `--prometheus-metrics` | `false` |
+| `redact_metadata` / `--redact-metadata` | `false` |
+
+By default `status.json.config` includes status settings such as rules, history
+paths and Grafana queries. [Metadata filtering](json-outputs.md#optional-metadata-filter)
+removes selected operator and contact data while preserving the effective
+rules and thresholds. A service started with filtering enabled cannot recover a
+previous unfiltered generation. Wait for a fresh publication before routing
+public traffic to it.
 
 Intervals accept 1–86400 seconds; collection deadlines and shutdown grace accept
 1–3600 seconds. Use `--prometheus-metrics=false` to override a file setting.
 The existing history directory is relative to the private state directory; an
 absolute history directory retains its meaning and receives its own writer lock.
-An unavailable history location degrades history until restart; status publication
-continues. Writer contention is a startup error.
+An unavailable history location degrades history until restart. Status publication
+continues. Writer contention is a startup error. Normal rotation limits incident
+precision without setting `cvmfs_service_storage_degraded`. Quarantined records
+and failed storage operations set the gauge. Review the
+[history migration steps](compatibility.md#upgrading-history-and-templates)
+before changing repository selection.
 
 Overrides are loaded once at startup. Place templates under
 `OVERRIDE_DIRECTORY/templates/` and public resources under
@@ -126,7 +138,8 @@ matching the existing frontend protocol.
 Rendering and publication failures retain the previous public bundle. On restart,
 the service restores a compatible committed bundle before starting collection,
 without rewriting its timestamps. Compatibility covers status configuration,
-public paths, metrics selection, renderer identity, templates and public resources.
+public paths, metadata filtering, metrics selection, renderer identity, templates
+and public resources.
 Incomplete staging directories are ignored. The previous committed generation and
 backup manifest support recovery from a corrupt newest generation or manifest.
 Two committed generations are retained; failed staging is cleaned up after a
@@ -164,13 +177,13 @@ and executes the service as PID 1; there is no shell or package manager.
 CI builds and smoke-tests the actual production image on native amd64 and arm64
 runners, including packaging a prebuilt binary. Tagged releases reuse the exact
 server binary from each checksum-verified release archive and publish a combined
-image manifest at `ghcr.io/eessi/cvmfs-status-page-rust:v0.0.3`. Architecture tags
-are `v0.0.3-amd64` and `v0.0.3-arm64`; there is no `latest` tag. The archives
+image manifest at `ghcr.io/eessi/cvmfs-status-page-rust:v0.0.4`. Architecture tags
+are `v0.0.4-amd64` and `v0.0.4-arm64`; there is no `latest` tag. The archives
 contain both static binaries. The installer continues installing the generator;
 extract `cvmfs-status-server` from the archive to install the standalone service.
 
 For standalone installations, `cvmfs-status-server self-update` installs the latest
-stable release; `--tag v0.0.3` selects a specific release and `--yes` skips
+stable release; `--tag v0.0.4` selects a specific release and `--yes` skips
 confirmation. Restart the service after replacing its executable. See the
 [in-place update guide](../README.md#in-place-updates) for verification,
 permissions and rollback behavior. Update container deployments by replacing
@@ -246,10 +259,10 @@ docker compose build
 docker compose up -d
 ```
 
-Select the v0.0.3 tag with `CVMFS_STATUS_IMAGE` to use the prebuilt image:
+Select the v0.0.4 tag with `CVMFS_STATUS_IMAGE` to use the prebuilt image:
 
 ```sh
-export CVMFS_STATUS_IMAGE=ghcr.io/eessi/cvmfs-status-page-rust:v0.0.3
+export CVMFS_STATUS_IMAGE=ghcr.io/eessi/cvmfs-status-page-rust:v0.0.4
 docker compose up -d --no-build --pull always
 ```
 
@@ -297,7 +310,7 @@ With the supplied service settings, the container provides:
 | Listener | Paths | Purpose |
 | --- | --- | --- |
 | Public, port `8080` | `/`, `/index.html`, `/status.json` | Status page and current CVMFS status. |
-| Public, port `8080` | `/trends.html`, `/trends.json`, `/history.json` | Trends and history; `history.json` requires enabled history. |
+| Public, port `8080` | `/trends.html`, `/trends.json`, `/history.json`, `/history-summary.json` | Both history endpoints require successful history processing. |
 | Public, port `8080` | `/metrics` | CVMFS status metrics, enabled by `prometheus_metrics`. |
 | Operational, port `9090` | `/readyz` | HTTP 200 when a usable publication exists and the worker is running; otherwise 503. |
 | Operational, port `9090` | `/diagnostics`, `/metrics` | Publication freshness, failures, effective service settings and `cvmfs_service_*` metrics. |

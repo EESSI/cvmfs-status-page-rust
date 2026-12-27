@@ -1,5 +1,6 @@
 //! Validated public artifacts and immutable reader snapshots, independent of collection.
-use chrono::DateTime;
+use bytes::Bytes;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,6 +36,11 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 /// Public URL paths are canonical relative paths, never filesystem capabilities.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct PublicPath(String);
+impl std::borrow::Borrow<str> for PublicPath {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
 impl PublicPath {
     pub fn new(path: impl Into<String>) -> Result<Self> {
         let path = path.into();
@@ -55,6 +61,7 @@ impl PublicPath {
                         | "service.json"
                         | "replication-state.json"
                         | "committed.json"
+                        | "previous-committed.json"
                 )
             )
         {
@@ -71,12 +78,15 @@ impl PublicPath {
 #[derive(Clone, Debug, Serialize)]
 pub struct Artifact {
     content_type: String,
-    body: Vec<u8>,
+    body: Bytes,
     etag: String,
 }
 impl Artifact {
     pub fn new(content_type: impl Into<String>, body: Vec<u8>) -> Result<Self> {
-        let content_type = content_type.into();
+        Self::from_bytes(content_type.into(), body.into())
+    }
+    /// Create an immutable artifact from an existing shared buffer.
+    pub fn from_bytes(content_type: String, body: Bytes) -> Result<Self> {
         if content_type.is_empty()
             || !content_type.is_ascii()
             || content_type.chars().any(char::is_control)
@@ -96,6 +106,10 @@ impl Artifact {
     pub fn body(&self) -> &[u8] {
         &self.body
     }
+    /// Clone the handle for an HTTP response without copying its contents.
+    pub fn shared_body(&self) -> Bytes {
+        self.body.clone()
+    }
     pub fn etag(&self) -> &str {
         &self.etag
     }
@@ -114,7 +128,7 @@ impl PublicBundle {
     ) -> Result<Self> {
         if compatibility.is_empty()
             || artifacts.is_empty()
-            || DateTime::from_timestamp(generated_at, 0).is_none()
+            || Timestamp::from_second(generated_at).is_err()
         {
             return Err(StorageError::InvalidBundle(
                 "empty bundle, compatibility or invalid timestamp".into(),
@@ -136,10 +150,7 @@ impl PublicBundle {
         &self.artifacts
     }
     pub fn get(&self, path: &str) -> Option<&Artifact> {
-        self.artifacts
-            .iter()
-            .find(|(p, _)| p.as_str() == path)
-            .map(|(_, a)| a)
+        self.artifacts.get(path)
     }
     /// Decode and revalidate persisted transport data; public JSON schemas live in presentation.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -165,20 +176,28 @@ impl PublicBundle {
     }
 }
 pub fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(result, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    result
 }
 
 #[derive(Clone, Default)]
 pub struct PublishedSite(Arc<RwLock<Option<Arc<PublicBundle>>>>);
 impl PublishedSite {
     pub fn current(&self) -> Option<Arc<PublicBundle>> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     /// Call only with a bundle whose durable commit completed (or recovered one).
     pub fn publish(&self, bundle: PublicBundle) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(bundle));
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(bundle));
     }
 }

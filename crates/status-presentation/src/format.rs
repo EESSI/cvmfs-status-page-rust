@@ -1,61 +1,54 @@
+pub use crate::prometheus::generate_prometheus_metrics;
 use crate::{
-    models::*,
-    prometheus::MetricsBuilder,
+    models::{
+        DiskUsageJson, DiskUsagePoint, EESSIStatus, ExternalMetricsJson, Status, StatusManager,
+        StatusPageData, StatusPresentation, StratumStatus, TrendsPageData,
+    },
     templating::{RepoStatus, StatusInfo},
 };
 use anyhow::Result;
-use chrono::{DateTime, NaiveDate, Utc};
-use log::{info, warn};
+use jiff::Timestamp;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use status_application::{config, ExternalSnapshot, OutputPaths};
 use status_domain::observations::ServerType;
 use status_domain::{derived::DerivedMetrics, history::HistoryView};
 use std::{
     collections::BTreeMap,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
 };
-pub(crate) struct FormatPaths {
-    output_file: PathBuf,
-    json_output_file: PathBuf,
-    trends_output_file: PathBuf,
-    trends_json_output_file: PathBuf,
-}
-impl From<&OutputPaths> for FormatPaths {
-    fn from(paths: &OutputPaths) -> Self {
-        Self {
-            output_file: paths.html().into(),
-            json_output_file: paths.json().into(),
-            trends_output_file: paths.trends_html().into(),
-            trends_json_output_file: paths.trends_json().into(),
-        }
-    }
-}
+
+/// Project the current evaluation into the v1 status page and JSON model.
+///
+/// # Errors
+/// Conversion is currently infallible. The return type preserves the existing
+/// interface for generator callers.
 pub fn generate_status_page_data(
     config_manager: &config::ConfigManager,
     status_manager: &StatusManager,
     health: &status_domain::Health,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<StatusPageData> {
-    let config = config_manager.get_config();
-    let s0status = health.stratum0;
-    let s1status = health.stratum1;
-    let syncstatus = health.syncservers;
-    let eessi_status = health.overall;
+    let config = config_manager.config().clone();
 
     Ok(StatusPageData {
         title: config.meta.title.clone(),
-        eessi_status: create_eessi_status(eessi_status),
+        eessi_status: create_eessi_status(health.overall),
         contact_email: config.meta.contact_email.clone(),
-        last_update: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        last_update: format!("{now:.0}"),
         legend: StatusInfo::all(),
-        stratum0: create_stratum_status(s0status, status_manager, ServerType::Stratum0),
-        stratum1: create_stratum_status(s1status, status_manager, ServerType::Stratum1),
-        syncservers: create_stratum_status(syncstatus, status_manager, ServerType::SyncServer),
+        stratum0: create_stratum_status(health.stratum0, status_manager, ServerType::Stratum0),
+        stratum1: create_stratum_status(health.stratum1, status_manager, ServerType::Stratum1),
+        syncservers: create_stratum_status(
+            health.syncservers,
+            status_manager,
+            ServerType::SyncServer,
+        ),
         repositories_status: create_repo_status(status_manager),
         repositories: status_manager.details_repositories(),
-        config: config_manager.get_config(),
+        config,
         servers: status_manager.get_server_status_for_all(),
         summary: Some(status_manager.current_summary()),
-        repositories_enriched: status_manager.repositories_enriched(),
+        repositories_enriched: status_manager.repositories().to_vec(),
         servers_enriched: status_manager.servers_enriched(),
         history_meta: None,
         trends_url: "trends.html".to_string(),
@@ -64,10 +57,11 @@ pub fn generate_status_page_data(
     })
 }
 
-pub(crate) fn apply_urls(args: &FormatPaths, data: &mut StatusPageData) {
-    data.trends_url = relative_url_from_file(&args.output_file, &args.trends_output_file);
-    data.history_url = relative_url_from_file(&args.output_file, Path::new("history.json"));
-    data.asset_base_url = asset_base_from_file(&args.output_file);
+pub(crate) fn apply_urls(paths: &OutputPaths, data: &mut StatusPageData) {
+    let status = Path::new(paths.html());
+    data.trends_url = relative_url_from_file(status, Path::new(paths.trends_html()));
+    data.history_url = relative_url_from_file(status, Path::new("history.json"));
+    data.asset_base_url = asset_base_from_file(status);
 }
 
 pub(crate) fn enrich_status_with_history(data: &mut StatusPageData, derived: &DerivedMetrics) {
@@ -80,25 +74,22 @@ pub(crate) fn enrich_status_with_history(data: &mut StatusPageData, derived: &De
 }
 
 pub(crate) fn build_trends_data(
-    args: &FormatPaths,
-    config_manager: &config::ConfigManager,
+    paths: &OutputPaths,
     status_page_data: &StatusPageData,
     history: Option<&HistoryView>,
     external_snapshot: Option<&ExternalSnapshot>,
-    now: &DateTime<Utc>,
+    now: Timestamp,
 ) -> TrendsPageData {
-    let config = config_manager.get_config();
-    let external_metrics = build_external_metrics(&config, history, external_snapshot);
+    let trends = Path::new(paths.trends_html());
+    let config = &status_page_data.config;
+    let external_metrics = build_external_metrics(config, history, external_snapshot, now);
     TrendsPageData {
         v: 1,
-        generated_at: now.timestamp(),
-        back_url: relative_url_from_file(&args.trends_output_file, &args.output_file),
-        status_json_url: relative_url_from_file(&args.trends_output_file, &args.json_output_file),
-        trends_json_url: relative_url_from_file(
-            &args.trends_output_file,
-            &args.trends_json_output_file,
-        ),
-        asset_base_url: asset_base_from_file(&args.trends_output_file),
+        generated_at: now.as_second(),
+        back_url: relative_url_from_file(trends, Path::new(paths.html())),
+        status_json_url: relative_url_from_file(trends, Path::new(paths.json())),
+        trends_json_url: relative_url_from_file(trends, Path::new(paths.trends_json())),
+        asset_base_url: asset_base_from_file(trends),
         title: "EESSI trends!".to_string(),
         contact_email: status_page_data.contact_email.clone(),
         external_metrics_configured: config.external_metrics.is_some(),
@@ -110,364 +101,98 @@ fn build_external_metrics(
     config: &config::ConfigFile,
     history: Option<&HistoryView>,
     external_snapshot: Option<&ExternalSnapshot>,
+    now: Timestamp,
 ) -> Option<ExternalMetricsJson> {
-    let ext_cfg = config.external_metrics.as_ref()?;
-    let history_series = history_disk_points(history);
-    let (series, fallback_from_history, fetched_at) = if let Some(snap) = external_snapshot {
-        (
-            merge_disk_points(&history_series, &snap.stratum1_disk_usage),
-            false,
-            Some(snap.fetched_at.timestamp()),
-        )
-    } else if !history_series.is_empty() {
-        (history_series, true, None)
-    } else {
-        return None;
-    };
-    if series.is_empty() {
-        warn!(
-            "external metrics are configured, but no live or historical disk usage samples are available for trends"
-        );
-        return None;
+    let config::ExternalMetricsConfig::Grafana(cfg) = config.external_metrics.as_ref()?;
+    let weeks = cfg.stratum1_disk_usage.range_weeks;
+    // Keep the inclusive start of the Grafana request even if the parallel
+    // server scrape takes several seconds to finish.
+    let live = external_snapshot.filter(|s| !s.stratum1_disk_usage.is_empty());
+    let window = cfg
+        .stratum1_disk_usage
+        .sample_window(live.map_or(now, |s| s.fetched_at.min(now)));
+
+    // One value per original observation, with live samples winning ties.
+    let mut points = BTreeMap::new();
+    for point in history.into_iter().flat_map(HistoryView::disk_points) {
+        if window.contains(&point.t) {
+            points.insert(point.t, point.bytes);
+        }
     }
-    let current = series.last()?.bytes;
-    let max = series.iter().map(|p| p.bytes).max().unwrap_or(current);
-    info!(
-        "building trends external metrics: source={}, points={}, fallback_from_history={}, current={}",
-        if external_snapshot.is_some() {
-            "grafana"
-        } else {
-            "history"
-        },
-        series.len(),
-        fallback_from_history,
-        format_bytes(current)
-    );
+    let mut fetched_at = None;
+    if let Some(snapshot) = live {
+        for point in &snapshot.stratum1_disk_usage {
+            if window.contains(&point.t) {
+                points.insert(point.t, point.bytes);
+                fetched_at = Some(snapshot.fetched_at.as_second());
+            }
+        }
+    }
+    let (&sampled_at, &current) = points.last_key_value()?;
+    let max = *points.values().max()?;
+    let series = points
+        .into_iter()
+        .map(|(t, bytes)| DiskUsagePoint { t, bytes })
+        .collect();
     Some(ExternalMetricsJson {
-        source: external_snapshot
-            .map(|s| s.source.clone())
-            .unwrap_or_else(|| match ext_cfg {
-                config::ExternalMetricsConfig::Grafana(_) => "grafana".to_string(),
-            }),
+        source: live.map_or_else(|| "grafana".into(), |s| s.source.clone()),
         fetched_at,
-        sampled_at: series.last().map(|p| p.t),
-        fallback_from_history,
+        sampled_at: Some(sampled_at),
+        fallback_from_history: fetched_at.is_none(),
         stratum1_disk_usage: DiskUsageJson {
-            unit: "bytes".to_string(),
+            unit: "bytes".into(),
             current_bytes: current,
             current_human: format_bytes(current),
             max_bytes_52w: max,
             max_human_52w: format_bytes(max),
+            range_weeks: (weeks != 52).then_some(weeks),
             series,
         },
     })
 }
 
-fn history_disk_points(history: Option<&HistoryView>) -> Vec<DiskUsagePoint> {
-    let Some(history) = history else {
-        return Vec::new();
-    };
-    let mut points = history
-        .daily
-        .iter()
-        .filter_map(|d| {
-            d.ext.as_ref().map(|ext| DiskUsagePoint {
-                t: ext.sampled_at,
-                bytes: ext.s1_disk_bytes_last,
-            })
-        })
-        .chain(history.raw.iter().filter_map(|s| {
-            s.ext.as_ref().map(|ext| DiskUsagePoint {
-                t: s.t,
-                bytes: ext.s1_disk_bytes,
-            })
-        }))
-        .collect::<Vec<_>>();
-    points.sort_by_key(|p| p.t);
-    points.dedup_by_key(|p| p.t);
-    points
-}
-
-fn merge_disk_points(history: &[DiskUsagePoint], live: &[DiskUsagePoint]) -> Vec<DiskUsagePoint> {
-    let mut map = BTreeMap::new();
-    for point in history {
-        map.insert(point.t, *point);
-    }
-    for point in live {
-        map.insert(point.t, *point);
-    }
-    map.into_values().collect()
-}
-
 fn format_bytes(bytes: u64) -> String {
-    const TB: f64 = 1_000_000_000_000.0;
-    const GB: f64 = 1_000_000_000.0;
-    if bytes as f64 >= TB {
-        format!("{:.2} TB", bytes as f64 / TB)
-    } else if bytes as f64 >= GB {
-        format!("{:.1} GB", bytes as f64 / GB)
+    // Round in decimal units without losing precision for large counters.
+    let rounded = |unit: u64| bytes / unit + u64::from(bytes % unit >= unit / 2);
+    if bytes >= 1_000_000_000_000 {
+        let value = rounded(10_000_000_000);
+        format!("{}.{:02} TB", value / 100, value % 100)
+    } else if bytes >= 1_000_000_000 {
+        let value = rounded(100_000_000);
+        format!("{}.{} GB", value / 10, value % 10)
     } else {
         format!("{bytes} B")
     }
 }
 
+#[must_use]
 pub fn relative_url_from_file(from_file: &Path, to: &Path) -> String {
-    let from_parent = from_file.parent().unwrap_or_else(|| Path::new(""));
-    let up_count = from_parent
+    const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    let path = to
         .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .count();
-    let mut parts = Vec::new();
-    for _ in 0..up_count {
-        parts.push("..".to_string());
-    }
-    for component in to.components() {
-        if let Component::Normal(part) = component {
-            parts.push(part.to_string_lossy().to_string());
-        }
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        parts.join("/")
-    }
+        .filter_map(|part| match part {
+            Component::Normal(name) => {
+                Some(utf8_percent_encode(&name.to_string_lossy(), SEGMENT).to_string())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{}{}", asset_base_from_file(from_file), path)
 }
 
+#[must_use]
 pub fn asset_base_from_file(from_file: &Path) -> String {
     let from_parent = from_file.parent().unwrap_or_else(|| Path::new(""));
     let up_count = from_parent
         .components()
         .filter(|c| matches!(c, Component::Normal(_)))
         .count();
-    if up_count == 0 {
-        String::new()
-    } else {
-        "../".repeat(up_count)
-    }
-}
-
-pub(crate) fn day_start_ts(date: &str) -> Option<i64> {
-    NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .ok()
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|dt| dt.and_utc().timestamp())
-}
-
-pub fn generate_prometheus_metrics(
-    status_page_data: &StatusPageData,
-    status_manager: &StatusManager,
-    timestamp: &DateTime<Utc>,
-    derived: Option<&DerivedMetrics>,
-) -> String {
-    use crate::models::StatusLevel;
-
-    let ts = timestamp.timestamp_millis();
-
-    let mut b = MetricsBuilder::new();
-    b.add_gauge(
-        "eessi_status",
-        "EESSI status",
-        status_page_data.eessi_status.level() as f64,
-        &[],
-        Some(ts),
-    )
-    .add_gauge(
-        "stratum0_status",
-        "Stratum0 status",
-        status_page_data.stratum0.level() as f64,
-        &[],
-        Some(ts),
-    )
-    .add_gauge(
-        "stratum1_status",
-        "Stratum1 status",
-        status_page_data.stratum1.level() as f64,
-        &[],
-        Some(ts),
-    )
-    .add_gauge(
-        "syncservers_status",
-        "SyncServers status",
-        status_page_data.syncservers.level() as f64,
-        &[],
-        Some(ts),
-    )
-    .add_gauge(
-        "repositories_status",
-        "Repositories status",
-        status_page_data.repositories_status.level() as f64,
-        &[],
-        Some(ts),
-    );
-
-    let maps = vec![
-        ("overall", status_page_data.eessi_status.level() as f64),
-        ("stratum0", status_page_data.stratum0.level() as f64),
-        ("stratum1", status_page_data.stratum1.level() as f64),
-        ("syncservers", status_page_data.syncservers.level() as f64),
-        (
-            "repositories",
-            status_page_data.repositories_status.level() as f64,
-        ),
-    ];
-
-    for (category, level) in maps {
-        b.add_gauge(
-            "status_overview",
-            "Status overview",
-            level,
-            &[("category", category)],
-            Some(ts),
-        );
-    }
-
-    for server in status_manager.get_all_servers() {
-        let ts_ms = Some(ts);
-
-        for failure in &server.failed_repositories {
-            b.add_gauge(
-                "repo_scrape_failed",
-                "Repository collection failed",
-                1.0,
-                &[
-                    ("type", server.server_type.to_label()),
-                    ("server", server.hostname.to_str()),
-                    ("repository", failure.name()),
-                ],
-                ts_ms,
-            );
-        }
-        for repo in server.repositories.iter() {
-            let repo_labels: [(&str, &str); 3] = [
-                ("type", server.server_type.to_label()),
-                ("server", server.hostname.to_str()),
-                ("repository", repo.name.as_str()),
-            ];
-
-            // The fields are:
-            // - c: Cryptographic hash of the repository’s current root catalog
-            // - b: Size of the root file catalog in bytes
-            // - a: true if the catalog should be fetched under its alternative name
-            // - r: MD5 hash of the repository’s current root path (usually always d41d8cd98f00b204e9800998ecf8427e)
-            // - x: Cryptographic hash of the signing certificate
-            // - g: true if the repository is garbage-collectable
-            // - h: Cryptographic hash of the repository’s named tag history database
-            // - t: Unix timestamp of this particular revision
-            // - d: Time To Live (TTL) of the root catalog
-            // - s: Revision number of this published revision
-            // - n: The full name of the manifested repository
-            // - m: Cryptographic hash of the repository JSON metadata
-            // - y: Cryptographic hash of the reflog checksum
-            // - l: currently unused (reserved for micro catalogs)
-            b.add_gauge(
-                "repo_revision",
-                "Repository revision",
-                repo.revision as f64,
-                &repo_labels,
-                ts_ms,
-            )
-            .add_gauge(
-                "repo_ttl",
-                "Repository TTL",
-                repo.manifest.ttl() as f64,
-                &repo_labels,
-                ts_ms,
-            )
-            .add_gauge(
-                "repo_catalogue_size",
-                "Repository catalogue size",
-                repo.manifest.catalogue_bytes() as f64,
-                &repo_labels,
-                ts_ms,
-            );
-            if let Some(timestamp) = repo.manifest.timestamp() {
-                b.add_gauge(
-                    "repo_timestamp",
-                    "Repository timestamp",
-                    timestamp as f64,
-                    &repo_labels,
-                    ts_ms,
-                );
-            }
-        }
-    }
-
-    if let Some(derived) = derived {
-        for (server, data) in &derived.servers {
-            let labels: [(&str, &str); 2] = [("type", &data.server_type), ("server", server)];
-            b.add_gauge(
-                "server_uptime_pct_30d",
-                "Server uptime percentage over observed samples in 30 days",
-                data.uptime.pct_30d,
-                &labels,
-                Some(ts),
-            )
-            .add_gauge(
-                "server_uptime_pct_90d",
-                "Server uptime percentage over observed samples in 90 days",
-                data.uptime.pct_90d,
-                &labels,
-                Some(ts),
-            )
-            .add_gauge(
-                "server_longest_outage_seconds_90d",
-                "Server longest outage seconds in 90 days",
-                data.uptime.longest_outage_seconds_90d as f64,
-                &labels,
-                Some(ts),
-            );
-            if let Some(mttr) = data.uptime.mttr_seconds_90d {
-                b.add_gauge(
-                    "server_mttr_seconds_90d",
-                    "Server mean time to recovery seconds in 90 days",
-                    mttr as f64,
-                    &labels,
-                    Some(ts),
-                );
-            }
-        }
-        for (repo, data) in &derived.repositories {
-            let labels: [(&str, &str); 1] = [("repository", repo)];
-            if let Some(v) = data.sync_lag_p50_30d {
-                b.add_gauge(
-                    "repo_sync_lag_seconds_p50_30d",
-                    "Repository sync lag p50 seconds in 30 days",
-                    v as f64,
-                    &labels,
-                    Some(ts),
-                );
-            }
-            if let Some(v) = data.sync_lag_p95_30d {
-                b.add_gauge(
-                    "repo_sync_lag_seconds_p95_30d",
-                    "Repository sync lag p95 seconds in 30 days",
-                    v as f64,
-                    &labels,
-                    Some(ts),
-                );
-            }
-            if let Some(v) = data.sync_lag_max_30d {
-                b.add_gauge(
-                    "repo_sync_lag_seconds_max_30d",
-                    "Repository sync lag max seconds in 30 days",
-                    v as f64,
-                    &labels,
-                    Some(ts),
-                );
-            }
-            if let Some(v) = data.revisions_per_week_30d {
-                b.add_gauge(
-                    "repo_revisions_per_week_30d",
-                    "Repository revisions per week in 30 days",
-                    v,
-                    &labels,
-                    Some(ts),
-                );
-            }
-        }
-    }
-
-    b.build()
+    "../".repeat(up_count)
 }
 
 fn create_eessi_status(status: Status) -> EESSIStatus {
@@ -504,11 +229,204 @@ fn create_stratum_status(
 }
 
 fn create_repo_status(status_manager: &StatusManager) -> RepoStatus {
-    let status = status_manager.repository_status();
-    RepoStatus {
-        name: "Repositories".to_string(),
-        status,
-        revision_class: status.class().to_string(),
-        snapshot_class: Status::OK.class().to_string(),
+    RepoStatus::new(
+        "Repositories".to_owned(),
+        status_manager.repository_status(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use status_application::config::ConfigFile;
+
+    fn config() -> ConfigFile {
+        let mut cfg: ConfigFile =
+            serde_json::from_str(include_str!("../../../config.json")).unwrap();
+        cfg.external_metrics = Some(
+            serde_json::from_value(json!({
+                "kind": "grafana", "url": "https://grafana.example.org",
+                "datasource_uid": "example", "token_env": "GRAFANA_TOKEN",
+                "stratum1_disk_usage": {"query": "disk", "instance_regex": ".*", "range_weeks": 2}
+            }))
+            .unwrap(),
+        );
+        cfg
+    }
+
+    #[test]
+    fn v1_configuration_keys_require_explicit_review_before_publication() -> anyhow::Result<()> {
+        fn check_keys(object: &serde_json::Value, expected: &str) {
+            use std::collections::BTreeSet;
+            let keys = object
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(keys, expected.split_whitespace().collect());
+        }
+
+        let manager = config::ConfigManager::try_from_config(config())?;
+        let servers = StatusManager::new(&[], None);
+        let health = status_domain::Health {
+            overall: Status::FAILED,
+            stratum0: Status::FAILED,
+            stratum1: Status::FAILED,
+            syncservers: Status::FAILED,
+        };
+        let data = generate_status_page_data(&manager, &servers, &health, Timestamp::now())?;
+        let status = serde_json::to_value(data)?;
+        let public = &status["config"];
+        check_keys(public, "meta servers repositories limit_scraping_to_repositories replication_grace_seconds ignored_repositories rules history external_metrics");
+        check_keys(
+            &public["meta"],
+            "title logging_level contact_email repo_url repo_url_text",
+        );
+        check_keys(&public["servers"][0], "hostname server_type backend_type");
+        check_keys(
+            &public["history"],
+            "enabled directory retention_days_raw retention_days_daily bucket_window_days",
+        );
+        check_keys(&public["rules"][0], "id description conditions");
+        check_keys(&public["rules"][0]["conditions"][0], "status when");
+        let external = &public["external_metrics"];
+        check_keys(
+            external,
+            "kind url datasource_uid token_env timeout_seconds stratum1_disk_usage",
+        );
+        check_keys(
+            &external["stratum1_disk_usage"],
+            "query range_weeks step instance_regex",
+        );
+        assert_eq!(external["token_env"], "GRAFANA_TOKEN");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_observations_keep_their_source_time_across_fetches_and_fallback() {
+        let cfg = config();
+        let now = Timestamp::from_second(2_000_000).unwrap();
+        let first = DiskUsagePoint {
+            t: now.as_second() - 14 * 86_400,
+            bytes: 500,
+        };
+        let latest = DiskUsagePoint {
+            t: now.as_second() - 3600,
+            bytes: 400,
+        };
+        let stale = DiskUsagePoint {
+            t: first.t - 1,
+            bytes: 900,
+        };
+        let future = DiskUsagePoint {
+            t: now.as_second() + 1,
+            bytes: 1000,
+        };
+        let mut snapshot = ExternalSnapshot {
+            source: "grafana".into(),
+            fetched_at: now,
+            stratum1_disk_usage: vec![stale, latest, first, future],
+        };
+        let mut history = HistoryView {
+            // The out-of-range peak must be excluded and a live correction at
+            // the same source time takes precedence over the saved daily peak.
+            daily_disk: BTreeMap::from([
+                (jiff::civil::date(1970, 1, 9), vec![stale]),
+                (
+                    jiff::civil::date(1970, 1, 10),
+                    vec![DiskUsagePoint {
+                        bytes: 800,
+                        ..first
+                    }],
+                ),
+            ]),
+            disk_points: vec![
+                DiskUsagePoint {
+                    bytes: 123,
+                    ..latest
+                },
+                future,
+            ],
+            ..HistoryView::default()
+        };
+        let generated = Timestamp::from_second(now.as_second() + 10).unwrap();
+        let live =
+            build_external_metrics(&cfg, Some(&history), Some(&snapshot), generated).unwrap();
+        assert_eq!(live.stratum1_disk_usage.series, [first, latest]);
+        assert_eq!(live.stratum1_disk_usage.max_bytes_52w, 500);
+        assert_eq!(live.stratum1_disk_usage.current_bytes, 400);
+        assert_eq!(live.sampled_at, Some(latest.t));
+        assert_eq!(live.fetched_at, Some(now.as_second()));
+        assert!(!live.fallback_from_history);
+
+        history.disk_points.extend([first, latest, latest]);
+        snapshot.stratum1_disk_usage.clear();
+        for fetch in [Some(&snapshot), None] {
+            let fallback = build_external_metrics(&cfg, Some(&history), fetch, now).unwrap();
+            assert!(fallback.fallback_from_history);
+            assert_eq!(fallback.sampled_at, Some(latest.t));
+            assert_eq!(fallback.fetched_at, None);
+            assert_eq!(fallback.stratum1_disk_usage.series, [first, latest]);
+        }
+        snapshot.stratum1_disk_usage.push(stale);
+        assert!(build_external_metrics(&cfg, None, Some(&snapshot), now).is_none());
+        assert!(build_external_metrics(&cfg, None, None, now).is_none());
+    }
+
+    #[test]
+    fn preserve_v1_peak_names_and_default_data_shape() {
+        let mut cfg = config();
+        let now = Timestamp::now();
+        let snapshot = ExternalSnapshot {
+            source: "grafana".into(),
+            fetched_at: now,
+            stratum1_disk_usage: vec![DiskUsagePoint {
+                t: now.as_second(),
+                bytes: 456,
+            }],
+        };
+        for range in [2, 52] {
+            let Some(config::ExternalMetricsConfig::Grafana(ref mut grafana)) =
+                cfg.external_metrics
+            else {
+                unreachable!()
+            };
+            grafana.stratum1_disk_usage.range_weeks = range;
+            let result = build_external_metrics(&cfg, None, Some(&snapshot), now).unwrap();
+            let mut disk = serde_json::to_value(result.stratum1_disk_usage).unwrap();
+            assert_eq!(
+                disk.as_object_mut().unwrap().remove("range_weeks"),
+                (range != 52).then_some(json!(range))
+            );
+            assert_eq!(
+                disk,
+                json!({
+                    "unit": "bytes", "current_bytes": 456, "current_human": "456 B",
+                    "max_bytes_52w": 456, "max_human_52w": "456 B",
+                    "series": [{"t": now.as_second(), "bytes": 456}]
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn nested_output_links_encode_individual_path_segments() {
+        assert_eq!(
+            relative_url_from_file(
+                Path::new("one/two/status.html"),
+                Path::new("disk usage/å+&.json")
+            ),
+            "../../disk%20usage/%C3%A5%2B%26.json"
+        );
+    }
+
+    #[test]
+    fn decimal_byte_display_rounds_without_overflow() {
+        assert_eq!(format_bytes(123), "123 B");
+        assert_eq!(format_bytes(1_050_000_000), "1.1 GB");
+        assert_eq!(format_bytes(1_123_456_789_123), "1.12 TB");
+        assert_eq!(format_bytes(u64::MAX), "18446744.07 TB");
     }
 }

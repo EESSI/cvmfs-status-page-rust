@@ -1,22 +1,21 @@
-use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use log::{debug, info};
-use rhai::{Engine, Scope};
+use rhai::Scope;
 use serde::{Deserialize, Serialize};
-use strum::IntoEnumIterator;
-use strum_macros::{AsRefStr, EnumIter};
+use strum::{AsRefStr, EnumIter, IntoEnumIterator};
 
 use crate::observations::{
-    Hostname, Manifest, PopulatedRepositoryOrReplica, PopulatedServer, RepositoryFailure,
-    ScrapedServer, ServerBackendType, ServerMetadata, ServerType,
+    Hostname, Manifest, PopulatedRepositoryOrReplica, RepositoryFailure, ScrapedServer,
+    ServerBackendType, ServerMetadata, ServerType,
 };
 
 use crate::replication::{ReplicationGrace, ReplicationTracker};
-use crate::rules::Condition;
 
 #[allow(clippy::upper_case_acronyms)]
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone, Copy, Eq, EnumIter, AsRefStr)]
+/// Declaration order is the severity order used when aggregating observations.
+#[derive(
+    Serialize, Deserialize, PartialEq, PartialOrd, Ord, Debug, Clone, Copy, Eq, EnumIter, AsRefStr,
+)]
 #[strum(ascii_case_insensitive)]
 pub enum Status {
     OK,
@@ -24,33 +23,6 @@ pub enum Status {
     WARNING,
     FAILED,
     MAINTENANCE,
-}
-
-impl PartialOrd for Status {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Status {
-    fn cmp(&self, other: &Self) -> Ordering {
-        use Status::*;
-        let self_index = match self {
-            OK => 0,
-            DEGRADED => 1,
-            WARNING => 2,
-            FAILED => 3,
-            MAINTENANCE => 4,
-        };
-        let other_index = match other {
-            OK => 0,
-            DEGRADED => 1,
-            WARNING => 2,
-            FAILED => 3,
-            MAINTENANCE => 4,
-        };
-        self_index.cmp(&other_index)
-    }
 }
 
 impl std::fmt::Display for Status {
@@ -110,16 +82,9 @@ impl Status {
         repo: &PopulatedRepositoryOrReplica,
         scraped_servers: &[ScrapedServer],
     ) -> Self {
-        let references = stratum0_references(scraped_servers);
-        if let Some(stratum0) = references.get(repo.name.as_str()) {
-            compare_with_stratum0(repo, stratum0)
-        } else {
-            let good_servers = scraped_servers
-                .iter()
-                .filter_map(ScrapedServer::as_populated_server)
-                .collect::<Vec<_>>();
-            compare_with_other_stratum1s(repo, &good_servers)
-        }
+        repository_facts(scraped_servers)
+            .get(repo.name.as_str())
+            .map_or(Self::OK, |facts| facts.revision_status(repo.revision()))
     }
 }
 
@@ -333,6 +298,7 @@ impl ToEESSILabel for ServerType {
 #[derive(Clone)]
 pub struct StatusManager {
     pub servers: Vec<Server>,
+    repositories: Vec<RepositoryEnriched>,
 }
 
 impl StatusManager {
@@ -340,10 +306,12 @@ impl StatusManager {
         scraped_servers: &[ScrapedServer],
         mut replication: Option<&mut ReplicationTracker>,
     ) -> Self {
-        let references = stratum0_references(scraped_servers);
+        let mut summaries = repository_facts(scraped_servers);
         if let Some(tracker) = replication.as_deref_mut() {
-            for repo in references.values() {
-                tracker.observe_stratum0(&repo.name, repo.revision());
+            for (name, facts) in &summaries {
+                if let Some(origin) = facts.origin {
+                    tracker.observe_stratum0(name, origin.revision());
+                }
             }
         }
         let servers: Vec<Server> = scraped_servers
@@ -354,13 +322,15 @@ impl StatusManager {
                         .repositories
                         .iter()
                         .map(|repo| {
+                            let facts = summaries
+                                .get_mut(repo.name.as_str())
+                                .expect("observed repository");
                             let replication_grace = if server.server_type == ServerType::Stratum1 {
                                 replication.as_deref().and_then(|tracker| {
-                                    let reference = references.get(repo.name.as_str());
                                     tracker.grace_for(
                                         &repo.name,
                                         repo.revision(),
-                                        reference.map(|r| r.revision()),
+                                        facts.origin.map(PopulatedRepositoryOrReplica::revision),
                                     )
                                 })
                             } else {
@@ -369,8 +339,10 @@ impl StatusManager {
                             let status_revision = if replication_grace.is_some() {
                                 Status::OK
                             } else {
-                                Status::get_repo_revision_status(repo, scraped_servers)
+                                facts.revision_status(repo.revision())
                             };
+                            facts.status =
+                                Some(facts.status.unwrap_or(Status::OK).max(status_revision));
                             Repositories {
                                 name: repo.name.clone(),
                                 revision: repo.revision(),
@@ -418,11 +390,14 @@ impl StatusManager {
             })
             .collect();
 
-        StatusManager { servers }
-    }
-
-    pub fn get_all_servers(&self) -> Vec<&Server> {
-        self.servers.iter().collect()
+        let repositories = summaries
+            .into_iter()
+            .map(|(name, facts)| facts.summary(name))
+            .collect();
+        StatusManager {
+            servers,
+            repositories,
+        }
     }
 
     pub fn get_by_type(&self, server_type: ServerType) -> Vec<&Server> {
@@ -433,17 +408,19 @@ impl StatusManager {
     }
 
     pub fn get_by_type_ok(&self, server_type: ServerType) -> Vec<&Server> {
-        self.get_by_type(server_type)
-            .into_iter()
-            .filter(|s| s.status == Status::OK)
+        self.servers
+            .iter()
+            .filter(|s| s.server_type == server_type && s.status == Status::OK)
             .collect()
     }
 
     pub fn current_summary(&self) -> StatusSummary {
-        let mut countries = Vec::<String>::new();
-        countries.sort();
-        countries.dedup();
-
+        let count = |kind| {
+            self.servers
+                .iter()
+                .filter(|s| s.server_type == kind)
+                .count()
+        };
         let total_catalogue_size_bytes = self
             .servers
             .iter()
@@ -452,82 +429,14 @@ impl StatusManager {
             .fold(0, u64::saturating_add);
 
         StatusSummary {
-            stratum0_count: self.get_by_type(ServerType::Stratum0).len(),
-            stratum1_count: self.get_by_type(ServerType::Stratum1).len(),
-            syncserver_count: self.get_by_type(ServerType::SyncServer).len(),
-            repo_count: self.get_status_per_unique_repo().len(),
+            stratum0_count: count(ServerType::Stratum0),
+            stratum1_count: count(ServerType::Stratum1),
+            syncserver_count: count(ServerType::SyncServer),
+            repo_count: self.repositories.len(),
             total_catalogue_size_bytes,
             worst_sync_lag_seconds: self.worst_sync_lag_seconds(),
-            geographic_spread: GeographicSpread {
-                stratum1_countries: countries,
-            },
+            geographic_spread: GeographicSpread::default(),
         }
-    }
-
-    pub fn repositories_enriched(&self) -> Vec<RepositoryEnriched> {
-        let repo_status = self.get_status_per_unique_repo();
-        let mut names = repo_status.keys().cloned().collect::<Vec<_>>();
-        names.sort();
-
-        names
-            .into_iter()
-            .map(|name| {
-                let stratum0_repo = self
-                    .servers
-                    .iter()
-                    .find(|s| s.server_type == ServerType::Stratum0)
-                    .and_then(|s| s.repositories.iter().find(|r| r.name == name));
-                let stratum1_revisions = self
-                    .servers
-                    .iter()
-                    .filter(|s| s.server_type == ServerType::Stratum1)
-                    .flat_map(|s| s.repositories.iter().filter(|r| r.name == name))
-                    .map(|r| r.revision)
-                    .collect::<Vec<_>>();
-                let stratum1_timestamps = self
-                    .servers
-                    .iter()
-                    .filter(|s| s.server_type == ServerType::Stratum1)
-                    .flat_map(|s| s.repositories.iter().filter(|r| r.name == name))
-                    .filter_map(|r| r.manifest.t)
-                    .collect::<Vec<_>>();
-                let stratum1_min_revision = stratum1_revisions.iter().min().copied();
-                let stratum1_max_revision = stratum1_revisions.iter().max().copied();
-                let divergence = match (stratum1_min_revision, stratum1_max_revision) {
-                    (Some(min), Some(max)) => Some(max - min),
-                    _ => None,
-                };
-                let sync_lag_seconds =
-                    stratum0_repo
-                        .and_then(|s0| s0.manifest.t)
-                        .and_then(|s0_time| {
-                            stratum1_timestamps
-                                .iter()
-                                .min()
-                                .map(|min_ts| (s0_time - min_ts).max(0))
-                        });
-                let catalogue_size_bytes = stratum0_repo.map(|r| r.manifest.b).or_else(|| {
-                    self.servers
-                        .iter()
-                        .flat_map(|s| s.repositories.iter())
-                        .find(|r| r.name == name)
-                        .map(|r| r.manifest.b)
-                });
-
-                RepositoryEnriched {
-                    name: name.clone(),
-                    status: *repo_status.get(&name).unwrap_or(&Status::OK),
-                    stratum0_revision: stratum0_repo.map(|r| r.revision),
-                    stratum0_timestamp: stratum0_repo.and_then(|r| r.manifest.t),
-                    stratum1_min_revision,
-                    stratum1_max_revision,
-                    divergence,
-                    sync_lag_seconds,
-                    catalogue_size_bytes,
-                    ttl_seconds: stratum0_repo.map(|r| r.manifest.d as i64),
-                }
-            })
-            .collect()
     }
 
     pub fn servers_enriched(&self) -> Vec<ServerEnriched> {
@@ -557,84 +466,10 @@ impl StatusManager {
     }
 
     pub fn worst_sync_lag_seconds(&self) -> Option<i64> {
-        let stratum0s = self.get_by_type(ServerType::Stratum0);
-        let stratum0 = stratum0s.first()?;
-        self.servers
+        self.repositories
             .iter()
-            .filter(|s| s.server_type == ServerType::Stratum1)
-            .flat_map(|s1| {
-                s1.repositories.iter().filter_map(|repo| {
-                    stratum0
-                        .repositories
-                        .iter()
-                        .find(|r| r.name == repo.name)
-                        .and_then(|s0_repo| Some((s0_repo.manifest.t? - repo.manifest.t?).max(0)))
-                })
-            })
+            .filter_map(|repo| repo.sync_lag_seconds)
             .max()
-    }
-
-    pub fn get_by_backend(&self, backend_type: ServerBackendType) -> Vec<&Server> {
-        self.servers
-            .iter()
-            .filter(|s| s.backend_type == backend_type)
-            .collect()
-    }
-
-    pub fn get_by_backend_detected(&self, backend_detected: ServerBackendType) -> Vec<&Server> {
-        self.servers
-            .iter()
-            .filter(|s| s.backend_detected == Some(backend_detected))
-            .collect()
-    }
-
-    pub fn get_by_hostname(&self, hostname: Hostname) -> Option<&Server> {
-        self.servers.iter().find(|s| s.hostname == hostname)
-    }
-
-    pub fn get_by_status(&self, status: Status) -> Vec<&Server> {
-        self.servers.iter().filter(|s| s.status == status).collect()
-    }
-
-    pub fn get_ok(&self) -> Vec<&Server> {
-        self.get_by_status(Status::OK)
-    }
-
-    pub fn get_failed(&self) -> Vec<&Server> {
-        self.get_by_status(Status::FAILED)
-    }
-
-    pub fn get_degraded(&self) -> Vec<&Server> {
-        self.get_by_status(Status::DEGRADED)
-    }
-
-    pub fn get_warning(&self) -> Vec<&Server> {
-        self.get_by_status(Status::WARNING)
-    }
-
-    pub fn get_maintenance(&self) -> Vec<&Server> {
-        self.get_by_status(Status::MAINTENANCE)
-    }
-
-    pub fn status_overall(&self, conditions: Vec<Condition>) -> Status {
-        debug!("Conditions for overall status: {:?}", conditions.len());
-        let status = self.evaluate_overall_conditions(conditions);
-        info!("Overall status: {:?}", status);
-        status
-    }
-
-    pub fn status_stratum1(&self, conditions: Vec<Condition>) -> Status {
-        debug!("Conditions for stratum1s: {:?}", conditions.len());
-        let status = self.evaluate_conditions_with_full_scope(conditions);
-        info!("Stratum1 status: {:?}", status);
-        status
-    }
-
-    pub fn status_stratum0(&self, conditions: Vec<Condition>) -> Status {
-        debug!("Conditions for stratum0s: {:?}", conditions.len());
-        let status = self.evaluate_conditions_with_full_scope(conditions);
-        info!("Stratum0 status: {:?}", status);
-        status
     }
 
     pub fn details_stratum0(&self) -> Vec<String> {
@@ -661,100 +496,59 @@ impl StatusManager {
             .collect()
     }
 
-    pub fn status_syncserver(&self, conditions: Vec<Condition>) -> Status {
-        debug!("Conditions for syncservers: {:?}", conditions.len());
-        let status = self.evaluate_conditions_with_full_scope(conditions);
-        info!("Syncserver status: {:?}", status);
-        status
-    }
-
     /// Get the status of the repositories across all servers.
     ///
     /// We return the worst status of all repositories.
     pub fn repository_status(&self) -> Status {
-        self.get_status_per_unique_repo()
-            .values()
-            .copied()
+        self.repositories
+            .iter()
+            .map(|repo| repo.status)
             .max()
             .unwrap_or(Status::FAILED)
     }
 
-    pub fn get_status_per_unique_repo(&self) -> HashMap<String, Status> {
-        let mut repo_status: HashMap<String, Status> = HashMap::new();
-
-        for server in &self.servers {
-            for failure in &server.failed_repositories {
-                repo_status.insert(failure.name().to_owned(), Status::FAILED);
-            }
-            for repo in &server.repositories {
-                let status = repo_status.get(&repo.name).unwrap_or(&Status::OK);
-                let new_status = status.max(&repo.status);
-                repo_status.insert(repo.name.clone(), *new_status);
-            }
-        }
-
-        repo_status
+    pub fn repositories(&self) -> &[RepositoryEnriched] {
+        &self.repositories
     }
 
-    fn evaluate_overall_conditions(&self, conditions: Vec<Condition>) -> Status {
-        self.evaluate_conditions_with_full_scope(conditions)
-    }
-
-    fn evaluate_conditions_with_full_scope(&self, conditions: Vec<Condition>) -> Status {
-        let mut scope = self.build_condition_scope();
-        let engine = Engine::new();
-
-        evaluate_conditions(conditions, &mut scope, &engine)
-    }
-
-    fn build_condition_scope(&self) -> Scope<'static> {
+    pub(crate) fn build_condition_scope(&self) -> Scope<'static> {
         let mut scope = Scope::new();
 
-        for server_type in [
-            ServerType::Stratum0,
-            ServerType::Stratum1,
-            ServerType::SyncServer,
+        for (server_type, legacy_key) in [
+            (ServerType::Stratum0, "stratum0_servers"),
+            (ServerType::Stratum1, "stratum1_servers"),
+            (ServerType::SyncServer, "sync_servers"),
         ] {
             let mut total = 0;
 
             for status in Status::iter() {
                 let count = self
-                    .get_by_status(status)
+                    .servers
                     .iter()
-                    .filter(|s| s.server_type == server_type)
+                    .filter(|s| s.status == status && s.server_type == server_type)
                     .count() as i64;
                 let key = format!(
                     "{}_{}",
                     server_type.to_label(),
                     status.as_ref().to_lowercase()
                 );
+                if status == Status::OK {
+                    scope.push(legacy_key, count);
+                }
                 total += count;
-                scope.push(&key, count);
+                scope.push(key, count);
             }
 
             scope.push(format!("{}_total", server_type.to_label()), total);
         }
 
-        let repo_status = self.get_status_per_unique_repo();
+        scope.push("repos_total", self.repositories.len() as i64);
 
-        scope.push(
-            "stratum0_servers",
-            self.get_by_type_ok(ServerType::Stratum0).len() as i64,
-        );
-
-        scope.push(
-            "stratum1_servers",
-            self.get_by_type_ok(ServerType::Stratum1).len() as i64,
-        );
-
-        scope.push(
-            "sync_servers",
-            self.get_by_type_ok(ServerType::SyncServer).len() as i64,
-        );
-
-        scope.push("repos_total", repo_status.len() as i64);
-
-        let not_ok_repos = repo_status.iter().filter(|r| r.1 != &Status::OK).count() as i64;
+        let not_ok_repos = self
+            .repositories
+            .iter()
+            .filter(|r| r.status != Status::OK)
+            .count() as i64;
 
         scope.push("repos_out_of_sync", not_ok_repos);
 
@@ -762,78 +556,81 @@ impl StatusManager {
     }
 }
 
-fn compare_with_other_stratum1s(
-    repo: &PopulatedRepositoryOrReplica,
-    all_servers: &[&PopulatedServer],
-) -> Status {
-    let max_divergence = all_servers
-        .iter()
-        .filter(|&&s| s.server_type == ServerType::Stratum1)
-        .flat_map(|&stratum1| {
-            stratum1
-                .repositories
-                .iter()
-                .find(|r| r.name == repo.name)
-                .map(|stratum1_repo| repo.revision().abs_diff(stratum1_repo.revision()))
-        })
-        .max()
-        .unwrap_or(0);
-
-    match max_divergence {
-        0 => Status::OK,
-        1 => Status::WARNING,
-        _ => Status::FAILED,
-    }
+/// Build one index for health, replication grace and the public summaries.
+/// Each repository uses the first successful origin in configured order.
+/// Without an origin, the two peer extremes determine the worst divergence.
+#[derive(Default)]
+struct RepositoryFacts<'a> {
+    origin: Option<&'a PopulatedRepositoryOrReplica>,
+    peers: Option<(u64, u64)>,
+    oldest_replica: Option<i64>,
+    first_size: Option<u64>,
+    status: Option<Status>,
 }
 
-fn stratum0_references(
-    scraped_servers: &[ScrapedServer],
-) -> HashMap<&str, &PopulatedRepositoryOrReplica> {
-    let mut references = HashMap::new();
-    for repo in scraped_servers
+fn repository_facts(servers: &[ScrapedServer]) -> BTreeMap<&str, RepositoryFacts<'_>> {
+    let mut result = BTreeMap::<&str, RepositoryFacts>::new();
+    for server in servers
         .iter()
         .filter_map(ScrapedServer::as_populated_server)
-        .filter(|server| server.server_type == ServerType::Stratum0)
-        .flat_map(|server| &server.repositories)
     {
-        // Keep the first successful observation of each repository, even when
-        // an earlier Stratum0 failed to collect that repository.
-        references.entry(repo.name.as_str()).or_insert(repo);
-    }
-    references
-}
-
-fn compare_with_stratum0(
-    repo: &PopulatedRepositoryOrReplica,
-    stratum0: &PopulatedRepositoryOrReplica,
-) -> Status {
-    let divergence = repo.revision().abs_diff(stratum0.revision());
-
-    match divergence {
-        0 => Status::OK,
-        1 => Status::WARNING,
-        _ => Status::FAILED,
-    }
-}
-
-fn evaluate_condition(condition: &Condition, scope: &mut Scope, engine: &Engine) -> bool {
-    match engine.eval_expression_with_scope::<bool>(scope, &condition.when) {
-        Ok(result) => result,
-        Err(e) => {
-            debug!("Failed to evaluate condition '{}': {}", condition.when, e);
-            false
+        for failure in &server.failed_repositories {
+            result.entry(failure.name()).or_default().status = Some(Status::FAILED);
+        }
+        for repo in &server.repositories {
+            let facts = result.entry(&repo.name).or_default();
+            facts.first_size.get_or_insert(repo.manifest.b);
+            match server.server_type {
+                ServerType::Stratum0 => {
+                    facts.origin.get_or_insert(repo);
+                }
+                ServerType::Stratum1 => {
+                    let revision = repo.revision();
+                    let (min, max) = facts.peers.unwrap_or((revision, revision));
+                    facts.peers = Some((min.min(revision), max.max(revision)));
+                    if let Some(time) = repo.manifest.t {
+                        facts.oldest_replica = Some(facts.oldest_replica.unwrap_or(time).min(time));
+                    }
+                }
+                ServerType::SyncServer => {}
+            }
         }
     }
+    result
 }
 
-fn evaluate_conditions(conditions: Vec<Condition>, scope: &mut Scope, engine: &Engine) -> Status {
-    conditions
-        .iter()
-        .inspect(|condition| {
-            debug!("Evaluating condition: {:?}", condition);
-        })
-        .find(|&condition| evaluate_condition(condition, scope, engine))
-        .map_or(Status::FAILED, |condition| condition.status)
+impl RepositoryFacts<'_> {
+    fn revision_status(&self, revision: u64) -> Status {
+        let difference = match (self.origin, self.peers) {
+            (Some(origin), _) => revision.abs_diff(origin.revision()),
+            (None, Some((min, max))) => revision.abs_diff(min).max(revision.abs_diff(max)),
+            (None, None) => 0,
+        };
+        match difference {
+            0 => Status::OK,
+            1 => Status::WARNING,
+            _ => Status::FAILED,
+        }
+    }
+
+    fn summary(self, name: &str) -> RepositoryEnriched {
+        let manifest = self.origin.map(|repo| &repo.manifest);
+        let timestamp = manifest.and_then(|m| m.t);
+        RepositoryEnriched {
+            name: name.to_owned(),
+            status: self.status.unwrap_or(Status::FAILED),
+            stratum0_revision: manifest.map(|m| m.s),
+            stratum0_timestamp: timestamp,
+            stratum1_min_revision: self.peers.map(|(min, _)| min),
+            stratum1_max_revision: self.peers.map(|(_, max)| max),
+            divergence: self.peers.map(|(min, max)| max - min),
+            sync_lag_seconds: timestamp
+                .zip(self.oldest_replica)
+                .map(|(published, replica)| (published - replica).max(0)),
+            catalogue_size_bytes: manifest.map(|m| m.b).or(self.first_size),
+            ttl_seconds: manifest.map(|m| i64::from(m.d)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -844,6 +641,19 @@ mod tests {
     use yare::parameterized;
 
     use crate::observations::Hostname;
+    use crate::rules::{Condition, Rule, Rules, GROUPS};
+
+    fn evaluate(
+        manager: &StatusManager,
+        conditions: &[Condition],
+    ) -> anyhow::Result<crate::Health> {
+        let groups = GROUPS.map(|id| Rule {
+            id: id.into(),
+            description: String::new(),
+            conditions: conditions.to_vec(),
+        });
+        Ok(Rules::compile(&groups)?.evaluate(manager))
+    }
 
     #[test]
     fn missing_stratum0_repository_uses_peer_revisions_without_signed_overflow() {
@@ -950,7 +760,10 @@ mod tests {
             },
         ];
 
-        StatusManager { servers }
+        StatusManager {
+            servers,
+            repositories: Vec::new(),
+        }
     }
 
     fn create_conditions_overall_legacy() -> Vec<Condition> {
@@ -999,7 +812,7 @@ mod tests {
     fn test_conditions_overall_legacy() {
         let status_manager = create_status_manager();
         let conditions = create_conditions_overall_legacy();
-        let overall_status = status_manager.evaluate_overall_conditions(conditions);
+        let overall_status = evaluate(&status_manager, &conditions).unwrap().overall;
         assert_eq!(overall_status, Status::DEGRADED);
     }
 
@@ -1007,8 +820,51 @@ mod tests {
     fn test_conditions_overall_new() {
         let status_manager = create_status_manager();
         let conditions = create_conditions_overall_new();
-        let overall_status = status_manager.evaluate_overall_conditions(conditions);
+        let overall_status = evaluate(&status_manager, &conditions).unwrap().overall;
         assert_eq!(overall_status, Status::DEGRADED);
+    }
+
+    #[test]
+    fn example_stratum1_thresholds_count_only_healthy_servers() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../config.json")).unwrap();
+        let groups: Vec<Rule> = serde_json::from_value(config["rules"].clone()).unwrap();
+        let rules = Rules::compile(&groups).unwrap();
+        let mut manager = create_status_manager();
+        for (healthy, expected) in [(0, Status::FAILED), (1, Status::WARNING), (2, Status::OK)] {
+            for (index, server) in manager
+                .servers
+                .iter_mut()
+                .filter(|server| server.server_type == ServerType::Stratum1)
+                .enumerate()
+            {
+                server.status = if index < healthy {
+                    Status::OK
+                } else {
+                    Status::DEGRADED
+                };
+            }
+            assert_eq!(rules.evaluate(&manager).stratum1, expected);
+        }
+    }
+
+    #[test]
+    fn runtime_error_stops_the_group_before_a_healthy_fallback() {
+        let manager = create_status_manager();
+        let conditions = [
+            Condition {
+                when: "10 / (stratum1_total - 2) > 3".into(),
+                status: Status::WARNING,
+            },
+            Condition {
+                when: "true".into(),
+                status: Status::OK,
+            },
+        ];
+        assert_eq!(
+            evaluate(&manager, &conditions).unwrap().overall,
+            Status::FAILED
+        );
     }
 
     #[test]
@@ -1025,7 +881,10 @@ mod tests {
             },
         ];
 
-        assert_eq!(status_manager.status_stratum1(conditions), Status::DEGRADED);
+        assert_eq!(
+            evaluate(&status_manager, &conditions).unwrap().stratum1,
+            Status::DEGRADED
+        );
     }
 
     #[test]
@@ -1037,7 +896,10 @@ mod tests {
             status: Status::WARNING,
         }];
 
-        assert_eq!(status_manager.status_stratum0(conditions), Status::WARNING);
+        assert_eq!(
+            evaluate(&status_manager, &conditions).unwrap().stratum0,
+            Status::WARNING
+        );
     }
 
     #[test]
@@ -1048,11 +910,14 @@ mod tests {
             status: Status::OK,
         }];
 
-        assert_eq!(status_manager.status_syncserver(conditions), Status::OK);
+        assert_eq!(
+            evaluate(&status_manager, &conditions).unwrap().syncservers,
+            Status::OK
+        );
     }
 
     #[test]
-    fn test_conditions_invalid_key_is_ignored() {
+    fn test_conditions_invalid_key_is_rejected() {
         let status_manager = create_status_manager();
         let conditions = vec![
             Condition {
@@ -1064,8 +929,7 @@ mod tests {
                 status: Status::DEGRADED,
             },
         ];
-        let overall_status = status_manager.evaluate_overall_conditions(conditions);
-        assert_eq!(overall_status, Status::DEGRADED);
+        assert!(evaluate(&status_manager, &conditions).is_err());
     }
 
     #[parameterized(
@@ -1085,7 +949,7 @@ mod tests {
             when,
             status: Status::OK,
         }];
-        let overall_status = status_manager.evaluate_overall_conditions(conditions);
+        let overall_status = evaluate(&status_manager, &conditions).unwrap().overall;
         assert_eq!(overall_status, Status::OK);
 
         let when = format!("{count} == {server_type}_total",);
@@ -1093,7 +957,7 @@ mod tests {
             when,
             status: Status::OK,
         }];
-        let overall_status = status_manager.evaluate_overall_conditions(conditions);
+        let overall_status = evaluate(&status_manager, &conditions).unwrap().overall;
         assert_eq!(overall_status, Status::OK);
     }
 }
