@@ -123,6 +123,23 @@ class FixtureHandler(BaseHTTPRequestHandler):
         pass
 
 
+def reviewed_html(test, scenario, status, trends):
+    """Apply only the reviewed template changes to the frozen reference."""
+    snapshot = '<td class="geoapi"><span class="status-ok fas fa-check"></span></td>'
+    unknown = ('<td class="geoapi"><span class="muted fas fa-question-circle" '
+               'role="img" title="Snapshot not checked" aria-label="Snapshot not checked"></span></td>')
+    test.assertEqual(status.count(snapshot), 0 if scenario.unavailable else 2)
+    status = status.replace(snapshot, unknown)
+    if scenario.history:
+        prefix = "..&#x2F;" if scenario.nested else ""
+        original = f'data-history-url="{prefix}history.json"'
+        test.assertEqual(status.count(original), 1)
+        status = status.replace(original, f'{original} data-history-summary-url="{prefix}history-summary.json"')
+    remote = '    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>\n'
+    test.assertEqual(trends.count(remote), 1)
+    return status, trends.replace(remote, "", 1)
+
+
 class HtmlOutputComparison(unittest.TestCase):
     maxDiff = None
 
@@ -270,6 +287,9 @@ class HtmlOutputComparison(unittest.TestCase):
                         expected[path] = (
                             server_html.replace(before, after) + separator + repository_html
                         )
+                        trends = "capacity/trends.html" if scenario.nested else "trends.html"
+                        changed = reviewed_html(self, scenario, expected[path].decode(), expected[trends].decode())
+                        expected[path], expected[trends] = (page.encode() for page in changed)
                         for path in expected:
                             with self.subTest(page=path):
                                 self.assertEqual(

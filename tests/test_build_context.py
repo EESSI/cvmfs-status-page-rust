@@ -43,7 +43,7 @@ class BuildContext(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     metadata = json.loads(result.stdout)
-                    self.assertEqual(Path(metadata["workspace_root"]), reference)
+                    self.assertEqual(Path(metadata["workspace_root"]).resolve(), reference.resolve())
                     self.assertEqual(len(metadata["workspace_members"]), 1)
 
     def test_every_manifest_and_embedded_input_is_copied(self):

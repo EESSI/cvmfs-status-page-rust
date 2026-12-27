@@ -363,6 +363,7 @@ mod tests {
 
     fn publisher(kind: &str, r: u64, ts: i64) -> SnapshotServer {
         SnapshotServer {
+            serving_at_collection: None,
             server_type: kind.to_owned(),
             failed_repositories: Vec::new(),
             s: Status::OK,
@@ -483,6 +484,7 @@ mod tests {
 
     fn server(status: Status, repos: &[&str]) -> SnapshotServer {
         SnapshotServer {
+            serving_at_collection: None,
             failed_repositories: Vec::new(),
             server_type: "stratum1".to_string(),
             s: status,

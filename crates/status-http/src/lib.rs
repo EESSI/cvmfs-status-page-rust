@@ -86,7 +86,7 @@ async fn public(request: HttpRequest, state: web::Data<PublicState>) -> HttpResp
                 futures::stream::empty::<Result<web::Bytes, actix_web::Error>>(),
             ))
     } else {
-        response.body(artifact.body().to_vec())
+        response.body(artifact.shared_body())
     }
 }
 fn not_found(request: &HttpRequest, state: &PublicState) -> HttpResponse {

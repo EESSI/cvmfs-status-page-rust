@@ -1,7 +1,7 @@
 # Compatibility and upgrading cron installations
 
-This guide covers upgrading the static generator from **v0.0.2** to
-**v0.0.3**. The same configuration and output validation also applies to the
+This guide covers upgrading the static generator from **v0.0.2** or **v0.0.3** to
+**v0.0.4**. The same configuration and output validation also applies to the
 new HTTP service. Review these requirements before replacing either binary.
 
 You can keep your cron job, the `cvmfs-status-page-rust` binary name and CLI option
@@ -9,9 +9,37 @@ names, and your existing static web server. Switching to `cvmfs-status-server` i
 optional. Compare the [deployment options](../README.md#deployment-options), and
 use the [service guide](service.md) if you want the HTTP service or Docker/Compose.
 
+## Upgrading history and templates
+
+Stop writers and back up the full state directory, templates, public resources
+and external history before upgrading. Run the new writer with your existing
+repository selection before adding or removing any repositories. Check
+`history_meta` in `status.json` after this first successful publication.
+
+- New observations record `serving_at_collection` for each server. A replica
+  can still serve all required repositories while behind on revisions.
+  Later changes to required names affect only future observations.
+- Earlier raw rows lack that field. The first scan saves the effective required
+  names in `legacy-repositories.json` beside `snapshots.jsonl`. Keep both files
+  together. If different configurations produced those rows, their exact
+  historical selections cannot be recovered. Existing daily counters stand.
+  Finish any interrupted legacy rotation with the original selection before
+  changing configuration. An inconsistent rollup stops compaction.
+- New private generation directories contain `bundle.bin`, a checksummed index
+  and binary bodies. Older `bundle.json` files remain readable. A change in
+  renderer version requires a fresh compatible publication. Restore the
+  pre-upgrade backup when rolling back.
+- The generator preserves existing templates and assets. To adopt the bundled
+  changes, merge `templates/status.html` and `resources/status.js` from
+  `crates/status-presentation/` into your copies. Use the new Snapshot cell
+  and the `data-history-summary-url` attribute. Remove the jsDelivr script
+  from `templates/trends.html` and keep the local `trends.js` and
+  `chart.umd.min.js`. Review service overrides the same way. If you have no
+  customizations, `--force-resource-creation` reinstalls the bundled files.
+
 ## Separating static state
 
-**Unreleased source builds.** The static generator still defaults to
+The static generator still defaults to
 `--destination` for both public output and state. Existing commands keep their
 locations. For a new static installation, store the templates and persistent
 data beside the web root.
@@ -33,10 +61,13 @@ To separate an existing installation safely, follow these steps.
    and `previous-committed.json` into the private directory when present. Keep
    public resources and generated pages under the destination.
 3. Move relative history stores to the same relative location under the private
-   directory. This includes `history/snapshots.jsonl`, `history/daily/` and
-   any `rejected-*.jsonl` records. Absolute paths keep their meaning. Replace
+   directory. This includes `history/snapshots.jsonl`, `history/daily/`,
+   `legacy-repositories.json` when present, plus any `rejected-*.jsonl` files.
+   Absolute paths keep their meaning. Replace
    paths such as `../archive` with an absolute path. A separate state directory
-   must reside outside the public destination.
+   must reside outside the public destination. Move the configuration file and
+   enabled history store outside it too. Preflight checks resolved paths even
+   with `--redact-metadata`. A relative `history` directory uses private state.
 4. Check the proposed command offline. The generator flags leftover templates,
    replication state and relative history when their new counterparts are missing.
    It locks the destination, state and any distinct history store during a run.
@@ -79,7 +110,9 @@ evaluation day and selected unordered collections. Health, revisions, upstream
 timestamps, counts, values, configuration, URLs and HTML markup are still compared.
 The tests account explicitly for the loopback Grafana address and a corrected
 measurement timestamp. The fixture no longer expects a second, synthetic copy
-of the same sample at publication time.
+of the same sample at publication time. The comparison also checks the exact
+changes to the Snapshot indicator, local chart loading, summary URL and
+unreachable sample rule.
 See the [fixture provenance and normalization rules](../tests/fixtures/compatibility/README.md)
 and [verification instructions](../tests/README.md#workspace-and-service-verification).
 This is evidence for the covered output contract, not a guarantee of byte-for-byte
@@ -135,7 +168,7 @@ HTTP service. Nested paths such as `status/index.html` remain supported.
 - Private top-level names such as `templates`, `history`, `generations`,
   `config.json`, `service.json`, `replication-state.json` and `committed.json`
   are reserved. Generated paths must not duplicate or nest under one another,
-  collide with bundled resources, or conflict with `history.json` or `metrics`,
+  collide with bundled resources, or conflict with `history.json`, `history-summary.json` or `metrics`,
   even when history or metrics are disabled.
 
 These restrictions concern public output names, not the filesystem paths passed
@@ -166,7 +199,7 @@ apply even to configured history settings when history is disabled:
 
 All four rule IDs must appear exactly once with nonempty conditions. The
 required IDs are `eessi_status`, `stratum0_servers`, `stratum1_servers` and
-`sync_servers`. Source builds check [every expression](../README.md#condition-evaluation-for-status)
+`sync_servers`. Both binaries check [every expression](../README.md#condition-evaluation-for-status)
 at startup. Authenticated Grafana requests require HTTPS. Explicit S3 servers require a nonempty
 effective repository selection after exclusions. With
 `limit_scraping_to_repositories: true`, exclusions do not affect selection.
@@ -177,7 +210,8 @@ The crates.io `cvmfs_server_scraper` 0.1.0 migration adds these checks and trans
 changes. Review configuration and upstream responses before upgrading:
 
 - Legacy `hostname` entries remain supported and retain that shape in
-  `--show-config` and public JSON. They use HTTP. Alternatively specify an
+  `--show-config` and public JSON. They use HTTP. HTTP is supported for CVMFS
+  and `--check-config` reports the number of HTTP origins. Alternatively specify an
   `endpoint`, such as `https://stratum1.example.org:8443`, with no credentials,
   base path, query or fragment. Use exactly one address field. Endpoints support
   DNS names and IPv4; IPv6 cannot yet be represented in this application's
@@ -188,6 +222,10 @@ changes. Review configuration and upstream responses before upgrading:
   that key on the old spelling. Existing history under a mixed-case or Unicode
   spelling stays under that old identity; new observations use the canonical
   name and start a separate history series.
+- To require HTTPS throughout CVMFS collection, set `require_cvmfs_https` to
+  `true` and give every server an explicit HTTPS endpoint. This setting
+  defaults to `false`. The monitor does not authenticate manifest signatures.
+  HTTP observations and derived history depend on the integrity of the network.
 - Repository names must be 1–255 ASCII letters, digits, dots, underscores or
   hyphens, without empty dot-separated components. Configured names, including
   ignored names, are checked at startup; at most 10000 configured names are
@@ -235,7 +273,7 @@ backup when rolling back, as described below.
 
 ### Destination storage and publication
 
-The generator now persists complete generations in its destination before
+The generator persists complete generations in its state directory before
 exporting public files. In addition to existing templates, resources, history
 and replication state, expect:
 
@@ -268,13 +306,11 @@ publishes a complete in-memory bundle only after a successful commit.
 1. Stop the scheduled job and wait for active generators to exit. Save the old
    binary and back up the configuration, complete destination, custom templates
    and resources, plus any history directory outside the destination.
-2. Extract the v0.0.3 release archive using the [manual installation steps](../README.md#manual-prebuilt-install),
-   or build the candidate with `cargo build --release --locked`. Before replacing
-   the installed binary, check configuration with the candidate's
-   `--configuration /path/to/config.json --show-config` options. For a source build:
-   `./target/release/cvmfs-status-page-rust --configuration /path/to/config.json --show-config`.
-   This validates configuration only; it does not check output paths, templates,
-   storage, network responses or collection duration.
+2. Extract the v0.0.4 release archive using the [manual installation steps](../README.md#manual-prebuilt-install),
+   or build the candidate with `cargo build --release --locked`. Run the candidate with the
+   usual destination, state and configuration options plus `--check-config`.
+   This checks configuration and output paths offline. It does not exercise
+   template rendering, writes or network access.
 3. Review the cron command's output names, template symlinks, configuration limits,
    storage permissions/capacity and schedule against the changes above. Preserve
    the destination and history paths so replication grace and history continue.

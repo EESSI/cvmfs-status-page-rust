@@ -84,6 +84,10 @@ impl From<ServerConfig> for ServerConfigInput {
     }
 }
 impl ServerConfig {
+    /// Whether status observations travel over plain HTTP.
+    pub fn uses_http(&self) -> bool {
+        self.server.endpoint().as_url().scheme() == "http"
+    }
     pub fn scraper_server(&self) -> &Server {
         &self.server
     }
@@ -142,6 +146,9 @@ fn default_step() -> String {
 pub struct ConfigFile {
     pub meta: ConfigSection,
     pub servers: Vec<ServerConfig>,
+    /// Opt in only for deployments whose CVMFS servers all support HTTPS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_cvmfs_https: bool,
     pub repositories: Vec<String>,
     #[serde(default = "scrape_only_explicit_repositories")]
     pub limit_scraping_to_repositories: bool,
@@ -223,6 +230,11 @@ impl ConfigManager {
     pub fn try_from_config(config: ConfigFile) -> anyhow::Result<Self> {
         let mut hosts = BTreeSet::new();
         for server in &config.servers {
+            anyhow::ensure!(
+                !config.require_cvmfs_https || !server.uses_http(),
+                "require_cvmfs_https needs an explicit https:// endpoint for {}",
+                server.scraper_server().hostname()
+            );
             anyhow::ensure!(
                 hosts.insert(server.scraper_server().hostname()),
                 "duplicate server hostname: {}",
@@ -335,6 +347,27 @@ mod tests {
     }
 
     #[test]
+    fn http_is_supported_by_default_and_https_policy_is_opt_in() {
+        let mut config: ConfigFile =
+            serde_json::from_str(include_str!("../../../config.json")).unwrap();
+        for address in [
+            serde_json::json!({"hostname":"example.org","server_type":"Stratum1"}),
+            serde_json::json!({"endpoint":"http://example.org:8000","server_type":"Stratum1"}),
+        ] {
+            config.servers = vec![serde_json::from_value(address).unwrap()];
+            config.require_cvmfs_https = false;
+            assert!(ConfigManager::try_from_config(config.clone()).is_ok());
+            config.require_cvmfs_https = true;
+            assert!(ConfigManager::try_from_config(config.clone()).is_err());
+        }
+        config.servers = serde_json::from_value(serde_json::json!([
+            {"endpoint":"https://example.org","server_type":"Stratum1"}
+        ]))
+        .unwrap();
+        assert!(ConfigManager::try_from_config(config).is_ok());
+    }
+
+    #[test]
     fn rejects_endpoints_with_the_same_public_identity() {
         let mut config: ConfigFile =
             serde_json::from_str(include_str!("../../../config.json")).unwrap();
@@ -428,6 +461,7 @@ mod tests {
                 repo_url: "https://example.com".to_string(),
                 repo_url_text: "example.com".to_string(),
             },
+            require_cvmfs_https: false,
             servers: vec![serde_json::from_value(serde_json::json!({"hostname":"example.com", "backend_type":"CVMFS", "server_type":"Stratum1"})).unwrap()],
             repositories: vec![],
             ignored_repositories: vec![],
@@ -454,6 +488,7 @@ mod tests {
                 repo_url: "https://example.com".to_string(),
                 repo_url_text: "example.com".to_string(),
             },
+            require_cvmfs_https: false,
             servers: vec![serde_json::from_value(serde_json::json!({"hostname":"example.com", "backend_type":"S3", "server_type":"Stratum1"})).unwrap()],
             repositories: vec![],
             ignored_repositories: vec![],

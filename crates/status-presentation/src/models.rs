@@ -222,12 +222,7 @@ impl StatusPresentation for StatusManager {
     fn details_repositories(&self) -> Vec<RepoStatus> {
         self.repositories()
             .iter()
-            .map(|repo| RepoStatus {
-                name: repo.name.clone(),
-                status: repo.status,
-                revision_class: repo.status.class().to_string(),
-                snapshot_class: Status::OK.class().to_string(),
-            })
+            .map(|repo| RepoStatus::new(repo.name.clone(), repo.status))
             .collect()
     }
 }

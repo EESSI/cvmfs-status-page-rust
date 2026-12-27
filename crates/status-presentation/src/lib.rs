@@ -117,6 +117,7 @@ impl Presentation {
                     paths.trends_html(),
                     paths.trends_json(),
                     "history.json",
+                    "history-summary.json",
                     "metrics"
                 ]
                 .iter()
@@ -174,6 +175,7 @@ impl Presentation {
         );
         if history {
             paths.push("history.json".into());
+            paths.push("history-summary.json".into());
         }
         if self.paths.metrics() {
             paths.push("metrics".into());
@@ -241,7 +243,13 @@ impl Renderer for Presentation {
                 &mut artifacts,
                 "history.json",
                 "application/json",
-                serde_json::to_vec_pretty(&history_json)?,
+                serde_json::to_vec(&history_json)?,
+            )?;
+            insert(
+                &mut artifacts,
+                "history-summary.json",
+                "application/json",
+                history_json::summary(derived)?,
             )?;
             let view = history.view();
             let (raw, daily) = history.counts();
@@ -314,14 +322,17 @@ impl Renderer for Presentation {
 pub fn export(bundle: &PublicBundle, destination: &Path) -> Result<()> {
     // Publish the data before any page that links to it, even when custom
     // page names sort ahead of history.json.
-    if let Some(history) = bundle.get("history.json") {
-        dependencies::atomic_write_public(&destination.join("history.json"), history.body())?;
+    let history_files = ["history.json", "history-summary.json"];
+    for name in history_files {
+        if let Some(history) = bundle.get(name) {
+            dependencies::atomic_write_public(&destination.join(name), history.body())?;
+        }
     }
     for (name, artifact) in bundle.artifacts() {
         let path = destination.join(name.as_str());
         // Static rendering has already installed or read these exact resources.
         // Keep the operator's files, permissions and modification times intact.
-        if name.as_str() == "history.json"
+        if history_files.contains(&name.as_str())
             || (RESOURCES.get_file(name.as_str()).is_some() && path.is_file())
         {
             continue;

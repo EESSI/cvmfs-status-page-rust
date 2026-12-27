@@ -136,7 +136,7 @@
                         <tr>
                             <td class="main">{{ repo.name }}</td>
                             <td class="updates"><span class="{{ repo.revision_class }}"></span></td>
-                            <td class="geoapi"><span class="{{ repo.snapshot_class }}"></span></td>
+                            <td class="geoapi"><span class="{{ repo.snapshot_class }}" role="img" title="Snapshot not checked" aria-label="Snapshot not checked"></span></td>
                         </tr>
                         {% endfor %}
                     </table>
@@ -147,7 +147,7 @@
         {% if data.history_meta %}
         <div class="history-panel">
             <h2>Recent history</h2>
-            <div id="history-bars" data-history-url="{{ data.history_url }}">
+            <div id="history-bars" data-history-url="{{ data.history_url }}" data-history-summary-url="{{ data.asset_base_url }}history-summary.json">
                 <p class="muted">Loading history...</p>
             </div>
         </div>

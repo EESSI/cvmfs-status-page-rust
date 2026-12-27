@@ -277,9 +277,10 @@ async fn worker(
                 .await;
         match result {
             Ok(Ok(generation)) => {
-                let (bundle, warnings) = generation.into_parts();
+                let degraded = generation.storage_degraded();
+                let (bundle, _) = generation.into_parts();
                 site.publish(bundle);
-                ops.success(!warnings.is_empty());
+                ops.success(degraded);
             }
             Ok(Err(err)) => {
                 ops.failure(err.downcast_ref::<status_storage::StorageError>().is_some());

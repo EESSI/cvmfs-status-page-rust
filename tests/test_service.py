@@ -259,10 +259,29 @@ class GeneratorSafety(unittest.TestCase):
             cwd=self.root, capture_output=True, text=True, timeout=10,
         )
 
+    def test_separate_state_keeps_private_inputs_outside_the_destination(self):
+        state = self.root / "private"
+        options = ("--check-config", "--state-directory", str(state), "--redact-metadata")
+        self.config["history"]["directory"] = str(self.out / "raw")
+        blocked = self.generate(*options)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("move history outside", blocked.stderr)
+        self.assertFalse(self.out.exists())
+        self.config["history"]["directory"] = str(self.root / "sibling")
+        self.assertEqual(self.generate(*options).returncode, 0)
+        self.out.mkdir()
+        settings = self.out / "settings.json"
+        settings.write_text(json.dumps(self.config))
+        blocked = subprocess.run([str(GENERATOR), "-c", str(settings), "-d", str(self.out), *options],
+                                 cwd=self.root, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("move the configuration", blocked.stderr)
+        self.assertFalse(state.exists())
+
     def test_preflight_before_writes(self):
         self.config["history"]["directory"] = "archive/raw"
         for name in ("index.html/sub", "Trends.html", "archive", "archive/raw/snapshots.jsonl",
-                     "previous-committed.json", "templates/_header.html", "metrics", "history.json",
+                     "previous-committed.json", "templates/_header.html", "metrics", "history.json", "history-summary.json",
                      "status.css", "status.css/sub", "webfonts/fa-solid-900.woff2"):
             with self.subTest(name=name):
                 self.assertNotEqual(self.generate("-j", name, "-f").returncode, 0)
@@ -342,6 +361,33 @@ class GeneratorSafety(unittest.TestCase):
 
 
 class ServiceAcceptance(unittest.TestCase):
+    def test_rotation_and_storage_errors_have_distinct_diagnostics(self):
+        scenario = replace(SCENARIOS[0], history=True)
+        for mode in ("normal", "quarantine", "append_error"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, upstream(scenario) as env:
+                root = Path(tmp)
+                path = config_file(root, scenario)
+                cfg = json.loads(path.read_text())
+                cfg["history"]["retention_days_raw"] = 1
+                path.write_text(json.dumps(cfg))
+                log = root / "state/history/snapshots.jsonl"
+                log.parent.mkdir(parents=True)
+                if mode == "append_error":
+                    log.mkdir()
+                else:
+                    row = dict(v=1, t=SEED_TS - 86400, run_duration_ms=1, overall="OK",
+                               categories={}, servers={"old.test": dict(type="stratum1", s="FAILED", repos={})})
+                    log.write_text(json.dumps(row) + "\n" + ("truncated" if mode == "quarantine" else ""))
+                with RunningService(root, scenario, env) as service:
+                    runtime = service.wait(lambda d: d["runtime"]["last_publication"] is not None)["runtime"]
+                    self.assertEqual(runtime["storage_degraded"], mode != "normal")
+                    self.assertEqual(runtime["failures"], 0)
+                    status = json.loads(request(service.public, "status.json")[2])
+                    if mode == "append_error":
+                        self.assertNotIn("history_meta", status)
+                    else:
+                        self.assertEqual(status["history_meta"]["snapshots_daily"], 1)
+
     def test_generator_excludes_competing_writers_across_roots(self):
         scenario = replace(SCENARIOS[0], history=True)
         started, release = threading.Event(), threading.Event()
@@ -472,6 +518,7 @@ class ServiceAcceptance(unittest.TestCase):
                         self.assertIn('repo_scrape_failed{type="stratum1",server="alpha.s1.test",repository="alpha.test"} 1', metrics)
                     raw = json.loads((root / "state/history/snapshots.jsonl").read_text().splitlines()[-1])
                     self.assertEqual(raw["servers"]["alpha.s1.test"]["failed_repositories"], expected)
+                    self.assertEqual(raw["servers"]["alpha.s1.test"]["serving_at_collection"], "FAILED")
 
     def test_optional_probe_deadline_keeps_repositories_and_recovers(self):
         scenario = SCENARIOS[0]
@@ -609,6 +656,17 @@ class ServiceAcceptance(unittest.TestCase):
                 root = Path(tmp)
                 generated = run_generator(GENERATOR, root, scenario, env)
                 expected = json.loads((FIXTURES / f"{scenario.name}.json").read_text())
+                status_page, trends_page = paths(scenario)
+                expected[status_page], expected[trends_page] = html_fixture.reviewed_html(
+                    self, scenario, expected[status_page], expected[trends_page])
+                status = expected["status.json"]
+                for repo in [status["repositories_status"], *status["repositories"]]:
+                    self.assertEqual(repo["snapshot_class"], "status-ok fas fa-check")
+                    repo["snapshot_class"] = "muted fas fa-question-circle"
+                conditions = next(rule["conditions"] for rule in status["config"]["rules"]
+                                  if rule["id"] == "stratum1_servers")
+                self.assertEqual(conditions.pop(2), {
+                    "status": "DEGRADED", "when": "stratum1_servers > 1 && stratum1_servers < 2"})
                 if scenario.external:
                     external = expected["status.json"]["config"]["external_metrics"]
                     self.assertEqual(external["url"], "http://metrics.test")
@@ -644,6 +702,21 @@ class ServiceAcceptance(unittest.TestCase):
                         self.assertEqual(int(head[1]["Content-Length"]), len(actual))
                         self.assertEqual(request(service.public, name, headers={"If-None-Match": headers["ETag"]})[0], 304)
                     self.assertEqual(expected, normalized(served))
+                    code, headers, summary = request(service.public, "history-summary.json")
+                    self.assertEqual(code, 200 if scenario.history else 404)
+                    if scenario.history:
+                        full = json.loads(served["history.json"])
+                        self.assertEqual(json.loads(summary), {"v": 1, "servers": {
+                            name: {"bars": server["bars"],
+                                   "uptime": {k: server["uptime"][k] for k in ("pct_90d", "observed_samples_90d")}}
+                            for name, server in full["servers"].items()}})
+                        self.assertEqual(json.loads(summary), json.loads((root / "output/history-summary.json").read_bytes()))
+                        head = request(service.public, "history-summary.json", "HEAD")
+                        self.assertEqual(head[0], 200)
+                        self.assertEqual(head[2], b"")
+                        self.assertEqual(int(head[1]["Content-Length"]), len(summary))
+                        self.assertEqual(request(service.public, "history-summary.json",
+                                                 headers={"If-None-Match": headers["ETag"]})[0], 304)
                     self.assertEqual(request(service.public, "status.css")[2], (root / "output/status.css").read_bytes())
                     self.assertEqual(request(service.public, "")[0], 404 if scenario.nested else 200)
                     for private in ("config.json", "service.json", "templates/status.html", "history/snapshots.jsonl", "replication-state.json", "committed.json", "diagnostics", "readyz", "generations", "../config.json"):

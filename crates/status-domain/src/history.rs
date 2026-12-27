@@ -35,7 +35,7 @@ pub struct HistoryView {
     pub servers: BTreeMap<String, ServerHistory>,
     pub repositories: BTreeMap<String, RepositoryHistory>,
     pub disk_points: Vec<DiskUsagePoint>,
-    pub daily_disk: BTreeMap<Date, DiskUsagePoint>,
+    pub daily_disk: BTreeMap<Date, Vec<DiskUsagePoint>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -83,6 +83,9 @@ pub struct SnapshotServer {
     #[serde(rename = "type")]
     pub server_type: String,
     pub s: Status,
+    /// Availability under the repository selection in effect during collection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_at_collection: Option<Status>,
     pub repos: BTreeMap<String, SnapshotRepo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_repositories: Vec<String>,
@@ -169,9 +172,19 @@ pub struct DailyExtRollup {
     pub s1_disk_bytes_last: u64,
     pub s1_disk_bytes_max: u64,
     pub sampled_at: i64,
+    /// Source time of the maximum. Older rollups only timestamped the last reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_sampled_at: Option<i64>,
 }
 
 impl Snapshot {
+    /// Freeze availability separately from revision health before persisting a new sample.
+    pub fn freeze_serving(&mut self, expected: &[String]) {
+        for server in self.servers.values_mut() {
+            server.serving_at_collection = Some(server.serving_status(expected));
+        }
+    }
+
     fn disk_point(&self) -> Option<DiskUsagePoint> {
         self.ext.as_ref().map(|ext| DiskUsagePoint {
             t: ext.sampled_at.unwrap_or(self.t),
@@ -237,6 +250,7 @@ impl Snapshot {
                     SnapshotServer {
                         server_type: server.server_type.to_label().to_string(),
                         s: server.status,
+                        serving_at_collection: None,
                         failed_repositories: server
                             .failed_repositories
                             .iter()
@@ -307,7 +321,11 @@ impl HistoryView {
 
     pub fn disk_points(&self) -> impl Iterator<Item = DiskUsagePoint> + '_ {
         // More recent runs can correct a sample with the same source time.
-        self.daily_disk.values().chain(&self.disk_points).copied()
+        self.daily_disk
+            .values()
+            .flatten()
+            .chain(&self.disk_points)
+            .copied()
     }
 
     fn record_time(&mut self, t: i64) {
@@ -337,7 +355,7 @@ impl HistoryView {
         }
     }
 
-    /// Incorporate the counts and last disk sample from a validated UTC day.
+    /// Incorporate counts and timestamped disk samples from a validated UTC day.
     pub fn record_daily(&mut self, daily: DailyRollup, now: i64, cutoff: i64) {
         self.daily_count += 1;
         let t = day_start_ts(daily.date);
@@ -346,13 +364,18 @@ impl HistoryView {
             return;
         }
         if let Some(ext) = daily.ext {
-            self.daily_disk.insert(
-                daily.date,
-                DiskUsagePoint {
-                    t: ext.sampled_at,
-                    bytes: ext.s1_disk_bytes_last,
-                },
-            );
+            let mut points = Vec::with_capacity(2);
+            if let Some(t) = ext.peak_sampled_at.filter(|&t| t != ext.sampled_at) {
+                points.push(DiskUsagePoint {
+                    t,
+                    bytes: ext.s1_disk_bytes_max,
+                });
+            }
+            points.push(DiskUsagePoint {
+                t: ext.sampled_at,
+                bytes: ext.s1_disk_bytes_last,
+            });
+            self.daily_disk.insert(daily.date, points);
         }
         for (host, server) in daily.servers {
             let stats = server.stats();
@@ -372,6 +395,9 @@ impl HistoryView {
 
 impl SnapshotServer {
     fn serving_status(&self, expected: &[String]) -> Status {
+        if let Some(status) = self.serving_at_collection {
+            return status;
+        }
         if self.s == Status::MAINTENANCE {
             Status::MAINTENANCE
         } else if self.repos.is_empty()
@@ -427,7 +453,8 @@ pub struct PendingDay {
     ok: usize,
     worst: Option<Status>,
     servers: BTreeMap<String, PendingServer>,
-    ext: Option<DailyExtRollup>,
+    disk: BTreeMap<i64, u64>,
+    legacy_peak: u64,
 }
 
 struct PendingServer {
@@ -441,16 +468,9 @@ impl PendingDay {
         self.ok += usize::from(snap.overall == Status::OK);
         self.worst = self.worst.max(Some(snap.overall));
         if let Some(point) = snap.disk_point() {
-            let ext = self.ext.get_or_insert(DailyExtRollup {
-                s1_disk_bytes_last: point.bytes,
-                s1_disk_bytes_max: point.bytes,
-                sampled_at: point.t,
-            });
-            ext.s1_disk_bytes_max = ext.s1_disk_bytes_max.max(point.bytes);
-            if point.t >= ext.sampled_at {
-                ext.s1_disk_bytes_last = point.bytes;
-                ext.sampled_at = point.t;
-            }
+            // A later scrape can correct an earlier value at the same source time.
+            self.legacy_peak = self.legacy_peak.max(point.bytes);
+            self.disk.insert(point.t, point.bytes);
         }
         for (host, server) in snap.servers {
             let sample = (snap.t, server.serving_status(expected));
@@ -469,6 +489,19 @@ impl PendingDay {
                 );
             }
         }
+    }
+
+    /// Compare interrupted rotations using the original peak policy for legacy files.
+    pub fn matches_stored(self, stored: &DailyRollup) -> Result<bool> {
+        let legacy_peak = self.legacy_peak;
+        let mut computed = self.finish(stored.date);
+        if let (Some(old), Some(new)) = (&stored.ext, &mut computed.ext) {
+            if old.peak_sampled_at.is_none() {
+                // Previous versions counted superseded readings at the same source time.
+                new.s1_disk_bytes_max = legacy_peak;
+            }
+        }
+        stored.matches(&computed)
     }
 
     #[must_use]
@@ -502,7 +535,19 @@ impl PendingDay {
                 ok_fraction: fraction(self.ok, self.count),
             },
             servers,
-            ext: self.ext,
+            ext: self.disk.last_key_value().map(|(&sampled_at, &last)| {
+                let (&peak, &max) = self
+                    .disk
+                    .iter()
+                    .max_by_key(|(_, bytes)| *bytes)
+                    .expect("a nonempty disk series has a maximum");
+                DailyExtRollup {
+                    sampled_at,
+                    s1_disk_bytes_last: last,
+                    s1_disk_bytes_max: max,
+                    peak_sampled_at: Some(peak),
+                }
+            }),
         }
     }
 }
@@ -540,6 +585,15 @@ impl DailyRollup {
         }
         if let Some(ext) = &self.ext {
             Timestamp::from_second(ext.sampled_at)?;
+            if let Some(peak) = ext.peak_sampled_at {
+                Timestamp::from_second(peak)?;
+                ensure!(
+                    peak <= ext.sampled_at
+                        && (peak != ext.sampled_at
+                            || ext.s1_disk_bytes_max == ext.s1_disk_bytes_last),
+                    "inconsistent daily disk peak time"
+                );
+            }
             ensure!(
                 ext.s1_disk_bytes_last <= ext.s1_disk_bytes_max,
                 "inconsistent daily disk usage"
@@ -554,7 +608,14 @@ impl DailyRollup {
     /// # Errors
     /// Returns an error if the computed rollup cannot round-trip through JSON.
     pub fn matches(&self, computed: &Self) -> Result<bool> {
-        Ok(*self == serde_json::from_slice::<Self>(&serde_json::to_vec(computed)?)?)
+        let mut replay: Self = serde_json::from_slice(&serde_json::to_vec(computed)?)?;
+        // Pre-upgrade interrupted rotations have no timestamp for the maximum.
+        if let (Some(stored), Some(new)) = (&self.ext, &mut replay.ext) {
+            if stored.peak_sampled_at.is_none() {
+                new.peak_sampled_at = None;
+            }
+        }
+        Ok(*self == replay)
     }
 }
 

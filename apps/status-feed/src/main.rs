@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use serde::Deserialize;
 use status_alert_webhook::{Format, Webhook};
-use status_alerting::{Alerting, Policy, Route};
+use status_alerting::{AlertSink, Alerting, Policy, Route};
 use status_evaluation::{Rule, RuleSet};
 use status_framework::{deliver, Engine};
 use status_model::{Component, Fact, Facts, Health, Id, StatusDocument, Timestamp};
@@ -19,8 +19,15 @@ use std::{
 
 #[derive(Parser)]
 struct Args {
-    #[arg(long)]
-    input: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "drain_only",
+        conflicts_with = "drain_only"
+    )]
+    input: Option<PathBuf>,
+    /// Deliver due alerts from the existing checkpoint without publishing a document.
+    #[arg(long, requires_all = ["deliver_alerts", "alerts"])]
+    drain_only: bool,
     #[arg(long)]
     rules: Option<PathBuf>,
     #[arg(long)]
@@ -121,7 +128,6 @@ fn now() -> Result<Timestamp> {
 }
 fn main() -> Result<()> {
     let args = Args::parse();
-    let input: Input = serde_json::from_slice(&read(&args.input)?)?;
     let rule_bytes = args.rules.as_deref().map(read).transpose()?;
     let rules = rule_bytes
         .as_deref()
@@ -171,6 +177,81 @@ fn main() -> Result<()> {
             }
         }
     }
+    let template = args.template.as_deref().map(read).transpose()?;
+    let template = template.as_deref().map(std::str::from_utf8).transpose()?;
+    let theme = Theme::new(template)?;
+    let identity = digest(rule_bytes.as_deref().unwrap_or(b"pre-evaluated-v1"));
+    let document = if let Some(path) = args.input.as_deref() {
+        let input: Input = serde_json::from_slice(&read(path)?)?;
+        let document = build_document(input, rules.as_ref())?;
+        fs::create_dir_all(&args.output_directory)?;
+        fs::create_dir_all(&args.state_directory)?;
+        let output_directory = args.output_directory.canonicalize()?;
+        let state_directory = args.state_directory.canonicalize()?;
+        anyhow::ensure!(
+            !output_directory.starts_with(&state_directory)
+                && !state_directory.starts_with(&output_directory),
+            "state and public output directories must be separate and must not contain each other"
+        );
+        Some(document)
+    } else {
+        anyhow::ensure!(
+            args.state_directory.is_dir(),
+            "draining requires an existing state directory"
+        );
+        None
+    };
+    let mut engine = Engine::open(
+        &identity,
+        status_framework_fs::open(&args.state_directory)?,
+        theme,
+        Alerting::new(namespace, routes)?,
+    )?;
+    if let Some(document) = document {
+        engine.update(document)?;
+        let bundle = engine
+            .site()
+            .current()
+            .context("no committed publication")?;
+        export(&bundle, &args.output_directory)?;
+        println!(
+            "Published {} components",
+            engine
+                .document()
+                .context("missing document")?
+                .components()
+                .len()
+        );
+    } else {
+        anyhow::ensure!(
+            engine.document().is_some(),
+            "no committed document to drain"
+        );
+    }
+    if args.deliver_alerts {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        // Bound a drain by the initial backlog. Never wait for a retry or
+        // spin on a route with an active lease. Normal updates send one batch.
+        let mut remaining = engine.alert_state().pending_count();
+        while remaining > 0 {
+            let count = runtime.block_on(deliver_batch(&mut engine, &sinks, remaining.min(32)))?;
+            if count == 0 || !args.drain_only {
+                break;
+            }
+            remaining -= count;
+        }
+    }
+    println!(
+        "{} pending alerts ({} dead letters)",
+        engine.alert_state().pending_count(),
+        engine.alert_state().dead_letters().count()
+    );
+    Ok(())
+}
+
+fn build_document(input: Input, rules: Option<&RuleSet>) -> Result<StatusDocument> {
     let at = now()?;
     let components = input
         .components
@@ -180,7 +261,6 @@ fn main() -> Result<()> {
                 (Some(health), None) => (health, raw.message),
                 (None, Some(facts)) => {
                     let decision = rules
-                        .as_ref()
                         .context("facts require --rules")?
                         .evaluate(&Facts::new(facts)?)?;
                     (decision.health(), decision.message().to_owned())
@@ -194,29 +274,12 @@ fn main() -> Result<()> {
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let document = StatusDocument::new(input.title, at, components)?;
-    let template = args.template.as_deref().map(read).transpose()?;
-    let template = template.as_deref().map(std::str::from_utf8).transpose()?;
-    let theme = Theme::new(template)?;
-    let identity = digest(rule_bytes.as_deref().unwrap_or(b"pre-evaluated-v1"));
-    fs::create_dir_all(&args.output_directory)?;
-    fs::create_dir_all(&args.state_directory)?;
-    let output_directory = args.output_directory.canonicalize()?;
-    let state_directory = args.state_directory.canonicalize()?;
-    anyhow::ensure!(
-        !output_directory.starts_with(&state_directory)
-            && !state_directory.starts_with(&output_directory),
-        "state and public output directories must be separate and must not contain each other"
-    );
-    let mut engine = Engine::open(
-        &identity,
-        status_framework_fs::open(&args.state_directory)?,
-        theme,
-        Alerting::new(namespace, routes)?,
-    )?;
-    engine.update(document)?;
-    for (path, artifact) in engine.site().current().unwrap().artifacts() {
-        let destination = args.output_directory.join(path.as_str());
+    Ok(StatusDocument::new(input.title, at, components)?)
+}
+
+fn export(bundle: &status_publication::PublicBundle, output_directory: &Path) -> Result<()> {
+    for (path, artifact) in bundle.artifacts() {
+        let destination = output_directory.join(path.as_str());
         let parent = destination.parent().context("output has no parent")?;
         fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -229,33 +292,115 @@ fn main() -> Result<()> {
         }
         file.persist(destination)?;
     }
-    if args.deliver_alerts {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let deliveries = engine.claim_deliveries(now()?, 32)?;
-        let jobs = deliveries
-            .iter()
-            .map(|delivery| {
-                let sink = sinks
-                    .get(delivery.event().route())
-                    .context("missing delivery adapter")?;
-                Ok(deliver(sink, delivery))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let outcomes = runtime.block_on(futures::future::join_all(jobs));
-        for (delivery, result) in deliveries.iter().zip(outcomes) {
-            if let Err(error) = &result {
-                eprintln!("alert {}: {error}", delivery.event().id());
-            }
-            engine.complete_delivery(delivery, result, now()?)?;
+    Ok(())
+}
+
+async fn deliver_batch(
+    engine: &mut Engine<Theme>,
+    sinks: &BTreeMap<Id, impl AlertSink>,
+    limit: usize,
+) -> Result<usize> {
+    let deliveries = engine.claim_deliveries(now()?, limit)?;
+    if deliveries.is_empty() {
+        return Ok(0);
+    }
+    let jobs = deliveries
+        .iter()
+        .map(|delivery| {
+            let sink = sinks
+                .get(delivery.event().route())
+                .context("missing delivery adapter")?;
+            Ok(deliver(sink, delivery))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let outcomes = futures::future::join_all(jobs).await;
+    for (delivery, result) in deliveries.iter().zip(outcomes) {
+        if let Err(error) = &result {
+            eprintln!("alert {}: {error}", delivery.event().id());
+        }
+        engine.complete_delivery(delivery, result, now()?)?;
+    }
+    Ok(deliveries.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use status_alerting::{AlertEvent, DeliveryError, EventKind};
+
+    #[test]
+    fn drain_requires_explicit_delivery_and_excludes_input() {
+        let args = ["feed", "--drain-only", "--alerts", "routes"];
+        assert!(Args::try_parse_from(args).is_err());
+        assert!(Args::try_parse_from(["feed", "--drain-only", "--deliver-alerts"]).is_err());
+        assert!(Args::try_parse_from(["feed"]).is_err());
+        assert!(Args::try_parse_from(args.into_iter().chain(["--deliver-alerts"])).is_ok());
+        assert!(Args::try_parse_from(args.into_iter().chain([
+            "--deliver-alerts",
+            "--input",
+            "page"
+        ]))
+        .is_err());
+    }
+
+    struct Success;
+    impl AlertSink for Success {
+        fn deliver<'a>(
+            &'a self,
+            event: &'a AlertEvent,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), DeliveryError>> {
+            assert_eq!(event.kind(), EventKind::Firing);
+            Box::pin(async { Ok(()) })
         }
     }
-    println!(
-        "Published {} components; {} pending alerts ({} dead letters)",
-        engine.document().unwrap().components().len(),
-        engine.alert_state().pending_count(),
-        engine.alert_state().dead_letters().count()
-    );
-    Ok(())
+
+    #[tokio::test]
+    async fn committed_alerts_can_be_drained_at_capacity_before_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let route = Id::new("test")?;
+        let open = || -> Result<Engine<Theme>> {
+            Ok(Engine::open(
+                "test",
+                status_framework_fs::open(dir.path())?,
+                Theme::new(None)?,
+                Alerting::new(
+                    Id::new("feed")?,
+                    vec![Route::new(
+                        route.clone(),
+                        Policy::new(0, 0)?,
+                        [Health::Failed],
+                    )?],
+                )?,
+            )?)
+        };
+        let at = now()?;
+        let document = |first| -> Result<StatusDocument> {
+            let components = (0..1024)
+                .map(|i| {
+                    let health = if i == 0 { first } else { Health::Failed };
+                    Component::new(Id::new(format!("job-{i}"))?, "Job", health, at)
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(StatusDocument::new("Jobs", at, components)?)
+        };
+        let mut engine = open()?;
+        engine.update(document(Health::Failed)?)?;
+        assert_eq!(engine.alert_state().pending_count(), 1024);
+        assert!(engine.update(document(Health::Healthy)?).is_err());
+        drop(engine);
+        let mut engine = open()?;
+        let previous = engine.site().current().unwrap();
+        let sinks = BTreeMap::from([(route.clone(), Success)]);
+        assert_eq!(deliver_batch(&mut engine, &sinks, 32).await?, 1);
+        assert_eq!(engine.alert_state().pending_count(), 1023);
+        assert!(std::sync::Arc::ptr_eq(
+            &previous,
+            &engine.site().current().unwrap()
+        ));
+        drop(engine);
+        let mut engine = open()?;
+        engine.update(document(Health::Healthy)?)?;
+        assert_eq!(engine.alert_state().pending_count(), 1024);
+        Ok(())
+    }
 }

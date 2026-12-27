@@ -122,6 +122,15 @@ async fn generate(args: Opt) -> Result<()> {
         &config.config().history,
     )?;
     if args.check_config {
+        let http = config
+            .config()
+            .servers
+            .iter()
+            .filter(|s| s.uses_http())
+            .count();
+        if http > 0 {
+            eprintln!("CVMFS uses HTTP for {http} configured server(s). Status observations are unauthenticated. The monitor does not verify manifest signatures.");
+        }
         return Ok(());
     }
     let _output_lock = separate
